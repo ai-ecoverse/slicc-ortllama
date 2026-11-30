@@ -59,7 +59,7 @@
     "onnxruntime-node": "1.31.1",
     "phonemize": "2.0.1",
     "phonemizer": "1.2.1",
-    "semantic-release": "25.0.9",
+    "semantic-release": "26.0.1",
     "webgpu": "0.6.2"
   },
   "dependencies": {
