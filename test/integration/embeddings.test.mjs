@@ -24,6 +24,8 @@ async function cached(id) {
 const resolved = await cached(MODEL);
 const skip =
   !resolved && !process.env.ORTLLAMA_REQUIRE_MODEL && `${MODEL} is not in the Hugging Face cache`;
+const quantized = resolved?.info.variants.find((v) => v.startsWith('q'));
+const fp32 = await cached(`${MODEL}:fp32`);
 
 const QUERY = 'Which planet is known as the Red Planet?';
 const PLANETS = [
@@ -127,9 +129,6 @@ async function hidden(id) {
   );
   return JSON.parse(stdout);
 }
-
-const quantized = resolved?.info.variants.find((v) => v.startsWith('q'));
-const fp32 = await cached(`${MODEL}:fp32`);
 
 describe('EmbeddingGemma 2 without onnxruntime-node', { skip }, () => {
   test('a quantized variant answers 422 on WASM', {

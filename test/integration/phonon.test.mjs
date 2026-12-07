@@ -42,6 +42,19 @@ const PTTS = [
   ['From 1445-1450 and 20-25 people.', 'From 1445 to 1450 and 20 to 25 people.'],
 ];
 
+async function cached() {
+  try {
+    await (await openCatalog({ env: { ...process.env, ORTLLAMA_MODEL_PATH: '' } })).resolve(PHONON);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const have = await cached();
+const skip =
+  !have && !process.env.ORTLLAMA_REQUIRE_MODEL && `${PHONON} is not in the Hugging Face cache`;
+
 test('English normalization reads text the way ptts --lang en does', () => {
   for (const [input, spoken] of PTTS) assert.equal(normalizeEnglish(input), spoken, input);
 });
@@ -72,19 +85,6 @@ test('the tokenizer falls back to bytes for pieces it lacks, as the Rust tokeniz
     [['Meet at 3:30.', 3, 59]]
   );
 });
-
-async function cached() {
-  try {
-    await (await openCatalog({ env: { ...process.env, ORTLLAMA_MODEL_PATH: '' } })).resolve(PHONON);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const have = await cached();
-const skip =
-  !have && !process.env.ORTLLAMA_REQUIRE_MODEL && `${PHONON} is not in the Hugging Face cache`;
 
 function pcmStats(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
