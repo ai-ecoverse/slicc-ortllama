@@ -11,6 +11,19 @@ export const CHECK_TOP = 5;
 export const CLOSE_MARGIN = 1;
 export const MEAN_LOGPROB = 0.15;
 
+export const KNOWN_DRIFT = [
+  {
+    model: 'ggml-org/Laya-GGUF',
+    variant: 'Q8_0',
+    revision: '845f314dd047fc2444a5289a4d50c1e1d59e27e1',
+    providers: ['cpu', 'wasm'],
+    answers: ['contrastive/authorization/v3-legacy-transfer-authorization-0004/b#0'],
+    mean: 0.025,
+    max: 0.28,
+    cause: "wllama 4's new CPU kernels",
+  },
+];
+
 function contextFor(train, hint) {
   const asked =
     Number.isInteger(hint?.contextLength) && hint.contextLength > 0
@@ -193,6 +206,45 @@ export function fixtureChat(f) {
   return { messages: f.messages, tools: [], toolChoice: 'auto', stop: [] };
 }
 
+export function knownDrift({ id, variant, reference, executionProviders }) {
+  const provider = executionProviders?.[0];
+  return (
+    KNOWN_DRIFT.find(
+      (d) =>
+        d.model === id &&
+        d.model === reference?.model &&
+        d.revision === reference?.revision &&
+        d.variant === variant &&
+        d.variant === reference?.variant &&
+        d.providers.includes(provider)
+    ) ?? null
+  );
+}
+
+export function allowDrift(compared, results, fixtures, drift, provider) {
+  if (compared.ok || !drift) return null;
+  const known = (f, q) => drift.answers.includes(`${f.name}#${q}`);
+  const others = compareFixtures(
+    results.map((probs, i) => probs.filter((_, q) => !known(fixtures[i], q))),
+    fixtures.map((f) => ({ ...f, probs: f.probs.filter((_, q) => !known(f, q)) }))
+  );
+  if (!others.ok || others.flips.length > 0) return null;
+  if (compared.mean > drift.mean || compared.max > drift.max) return null;
+  return {
+    provider,
+    cause: drift.cause,
+    changed: compared.flips.map((f) => f.at),
+    questions: compared.questions,
+    mean: compared.mean,
+    max: compared.max,
+    limits: { answers: drift.answers, mean: drift.mean, max: drift.max },
+  };
+}
+
+function driftSummary(d) {
+  return `passed with known drift on ${d.provider} (${d.cause}): ${d.changed.length} of ${d.questions} answers changed${d.changed.length ? ` (${d.changed.join(', ')})` : ''}, mean |dp| ${d.mean.toFixed(4)} (allowed ${d.limits.mean}), max ${d.max.toFixed(4)} (allowed ${d.limits.max})`;
+}
+
 export const ggufDecisions = {
   name: 'gguf-decisions',
   capability: 'systemone',
@@ -232,7 +284,7 @@ export const ggufDecisions = {
     };
   },
   checkOverrides: () => ({}),
-  async check(instance, { fixtures, now = () => performance.now() } = {}) {
+  async check(instance, { fixtures, now = () => performance.now(), ...about } = {}) {
     const started = now();
     const answer = await instance.systemOne(SMOKE_DECISION);
     const requestMs = now() - started;
@@ -240,11 +292,22 @@ export const ggufDecisions = {
     const results = [];
     for (const f of fixtures) results.push(await instance.probs(f.request));
     const compared = compareFixtures(results, fixtures);
+    const summary = `fixtures: ${compared.questions} questions, mean |dp| ${compared.mean.toFixed(4)}, max ${compared.max.toFixed(4)} (${compared.worstAt}), ${compared.flips.length} changed`;
+    const drift = allowDrift(
+      compared,
+      results,
+      fixtures,
+      knownDrift(about),
+      about.executionProviders?.[0]
+    );
+    if (!drift) return { requestMs, answer, ...compared, summary };
     return {
       requestMs,
       answer,
       ...compared,
-      summary: `fixtures: ${compared.questions} questions, mean |dp| ${compared.mean.toFixed(4)}, max ${compared.max.toFixed(4)} (${compared.worstAt}), ${compared.flips.length} changed`,
+      ok: true,
+      knownDrift: drift,
+      summary: `${summary}\n${driftSummary(drift)}`,
     };
   },
 };

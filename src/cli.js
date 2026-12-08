@@ -250,7 +250,13 @@ async function check(values, positionals, io) {
     executionProviders: entry.executionProviders,
     loadMs: entry.loadMs,
     ...(found ? { fixtures: found.path, reference: found.about } : {}),
-    ...(await engine.check(entry.instance, { fixtures, variant: resolved.variant })),
+    ...(await engine.check(entry.instance, {
+      fixtures,
+      id: resolved.id,
+      variant: resolved.variant,
+      reference: found?.about,
+      executionProviders: entry.executionProviders,
+    })),
   };
   await runtime.close();
   if (values.json) io.out.write(`${JSON.stringify(report, null, 2)}\n`);
