@@ -164,6 +164,48 @@ describe('gguf model files are read in large aligned chunks', () => {
     assert.equal(globalThis.File, RealFile);
   });
 
+  test('overlapping loads leave the real fetch and File behind', async () => {
+    const realFetch = globalThis.fetch;
+    const order = [];
+    const after = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const gated = (name, gate) => {
+      class Wllama {
+        static getLibllamaVersion() {
+          return 'b1-fake';
+        }
+
+        async loadModel() {
+          order.push(`${name} in`);
+          await after(gate);
+          order.push(`${name} out`);
+        }
+
+        getLoadedContextInfo() {
+          return { n_vocab: 3, n_layer: 2 };
+        }
+
+        async exit() {}
+      }
+      const url = pathToFileURL(join(tmpdir(), 'fake-wllama', 'index.js')).href;
+      return async () => ({ module: { Wllama }, url });
+    };
+    const open = (name, gate) =>
+      openWllama({
+        backend: { executionProviders: ['cpu'], track: 'node' },
+        files: virtualFiles(MIB).files,
+        rels: ['model.gguf'],
+        contextLength: 512,
+        library: gated(name, gate),
+        wasm: { Suspending() {}, promising() {} },
+        read: async () => new Uint8Array(8),
+      });
+    const loads = [open('first', 10), open('second', 50)];
+    for (const { release: done } of await Promise.all(loads)) await done();
+    assert.equal(globalThis.File, RealFile);
+    assert.equal(globalThis.fetch, realFetch);
+    assert.deepEqual(order, ['first in', 'first out', 'second in', 'second out']);
+  });
+
   test('the chunks are dropped once the model has loaded', async () => {
     const { reads, log } = await load(20 * MIB, function* () {
       yield [0, MIB];

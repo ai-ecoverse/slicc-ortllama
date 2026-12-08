@@ -145,7 +145,15 @@ export function servingWasm(path, bytes, fetcher = globalThis.fetch) {
       : fetcher(url, init);
 }
 
-export async function withWorker(Worker, fn, target = globalThis, globals = {}) {
+let turn = Promise.resolve();
+
+export function withWorker(Worker, fn, target = globalThis, globals = {}) {
+  const run = turn.then(() => swapped(Worker, fn, target, globals));
+  turn = run.catch(() => {});
+  return run;
+}
+
+async function swapped(Worker, fn, target, globals) {
   const swaps = { Worker, File: lazyFile(target.File), ...globals };
   const saved = Object.keys(swaps).map((name) => [
     name,
