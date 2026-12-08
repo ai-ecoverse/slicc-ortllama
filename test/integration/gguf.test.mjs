@@ -48,7 +48,26 @@ async function download() {
   return root;
 }
 
-if (!jspi && !process.execArgv.includes(JSPI)) {
+const wllama = jspi || process.execArgv.includes(JSPI);
+let env = { ...process.env, ORTLLAMA_EP: process.env.ORTLLAMA_EP ?? 'cpu', ORTLLAMA_API_KEY: '' };
+let fetched = null;
+if (wllama && !(await cached(env)) && process.env.CI) {
+  fetched = await download();
+  env = { ...env, HF_HUB_CACHE: fetched };
+}
+const have = await cached(env);
+const skip =
+  !have && !process.env.ORTLLAMA_REQUIRE_MODEL && `${MODEL} is not in the Hugging Face cache`;
+
+const skipFor = async (model) =>
+  !(await cached(env, model)) &&
+  !process.env.ORTLLAMA_REQUIRE_MODEL &&
+  `${model} is not in the Hugging Face cache`;
+
+const skipVision = await skipFor(VISION);
+const skipDecisions = await skipFor(DECISIONS);
+
+if (!wllama) {
   test(`GGUF tests on wllama run under ${JSPI}`, () => {
     const run = spawnSync(
       process.execPath,
@@ -58,16 +77,6 @@ if (!jspi && !process.execArgv.includes(JSPI)) {
     assert.equal(run.status, 0);
   });
 } else {
-  let env = { ...process.env, ORTLLAMA_EP: process.env.ORTLLAMA_EP ?? 'cpu', ORTLLAMA_API_KEY: '' };
-  let fetched = null;
-  if (!(await cached(env)) && process.env.CI) {
-    fetched = await download();
-    env = { ...env, HF_HUB_CACHE: fetched };
-  }
-  const have = await cached(env);
-  const skip =
-    !have && !process.env.ORTLLAMA_REQUIRE_MODEL && `${MODEL} is not in the Hugging Face cache`;
-
   describe('chat on a GGUF model through wllama', { skip }, () => {
     let server;
 
@@ -159,14 +168,6 @@ if (!jspi && !process.execArgv.includes(JSPI)) {
       assert.ok(report.tokens > 0);
     });
   });
-
-  const skipFor = async (model) =>
-    !(await cached(env, model)) &&
-    !process.env.ORTLLAMA_REQUIRE_MODEL &&
-    `${model} is not in the Hugging Face cache`;
-
-  const skipVision = await skipFor(VISION);
-  const skipDecisions = await skipFor(DECISIONS);
 
   describe('vision and decisions on GGUF models', { skip: skipVision && skipDecisions }, () => {
     let server;

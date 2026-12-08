@@ -56,6 +56,20 @@ await session.release();
 console.log(JSON.stringify({ track: backend.track, available: backend.availableProviders, ps, y }));
 `;
 
+async function whisperCached() {
+  try {
+    await (await openCatalog({ env: { ...process.env, ORTLLAMA_MODEL_PATH: '' } })).resolve(
+      WHISPER
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const skip =
+  !(await whisperCached()) && !process.env.ORTLLAMA_REQUIRE_MODEL && `${WHISPER} is not cached`;
+
 describe('ortllama on Node without onnxruntime-node', () => {
   let env;
   before(async () => {
@@ -108,20 +122,6 @@ describe('the backend loaders as package exports', () => {
     assert.deepEqual([backend.track, backend.executionProviders], ['web', ['wasm']]);
   });
 });
-
-async function whisperCached() {
-  try {
-    await (await openCatalog({ env: { ...process.env, ORTLLAMA_MODEL_PATH: '' } })).resolve(
-      WHISPER
-    );
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const skip =
-  !(await whisperCached()) && !process.env.ORTLLAMA_REQUIRE_MODEL && `${WHISPER} is not cached`;
 
 describe('ortllama serve without onnxruntime-node', { skip }, () => {
   let child;
