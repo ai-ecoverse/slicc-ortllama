@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HttpError } from '../../http/errors.js';
@@ -6,6 +7,7 @@ import {
   inThreadWorker,
   rangeBlob,
   releaseDevices,
+  servingWasm,
   trackGpu,
   withWorker,
   workerScope,
@@ -77,6 +79,7 @@ export async function openWllama({
   library = wllamaLibrary,
   gpus = gpuFor,
   wasm = globalThis.WebAssembly,
+  read = readFile,
 }) {
   if (!hasJspi(wasm))
     throw new HttpError(
@@ -121,14 +124,19 @@ export async function openWllama({
       handles.push(handle);
       blobs.push(rangeBlob(handle, (await handle.stat()).size));
     }
-    await withWorker(Worker, () =>
-      wllama.loadModel(blobs, {
-        n_ctx: contextLength,
-        n_threads: 1,
-        n_gpu_layers: device === 'webgpu' ? ALL_LAYERS : 0,
-        jinja: true,
-        ...options,
-      })
+    const fetch = servingWasm(wasmPath, await read(wasmPath));
+    await withWorker(
+      Worker,
+      () =>
+        wllama.loadModel(blobs, {
+          n_ctx: contextLength,
+          n_threads: 1,
+          n_gpu_layers: device === 'webgpu' ? ALL_LAYERS : 0,
+          jinja: true,
+          ...options,
+        }),
+      globalThis,
+      { fetch }
     ).finally(() => {
       for (const blob of blobs) blob.clear();
     });

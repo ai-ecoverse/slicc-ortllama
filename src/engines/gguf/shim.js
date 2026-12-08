@@ -54,6 +54,13 @@ export async function codeOf(url, { resolveUrl, fetcher = globalThis.fetch } = {
 
 const PROCESS_KEYS = ['versions', 'platform', 'arch'];
 
+export const webCrypto = {
+  randomFillSync: (view) => {
+    view.set(globalThis.crypto.getRandomValues(new Uint8Array(view.byteLength)));
+    return view;
+  },
+};
+
 export function workerScope({ dir, navigator, gpuGlobals = {}, modules = {} }) {
   const shadowProcess = {
     argv: [],
@@ -65,14 +72,14 @@ export function workerScope({ dir, navigator, gpuGlobals = {}, modules = {} }) {
     ...Object.fromEntries(PROCESS_KEYS.map((k) => [k, globalThis.process?.[k]])),
   };
   const threads = { isMainThread: true, Worker: undefined, workerData: undefined };
-  const found = { worker_threads: threads, fs, util, os, ...modules };
+  const found = { worker_threads: threads, fs, util, os, crypto: webCrypto, ...modules };
   const require = (name) => {
     const module = found[name.replace(/^node:/, '')];
     if (!module) throw new Error(`the in-thread wllama worker has no module ${name}`);
     return module;
   };
   return {
-    self: { name: '', location: { href: `file://${dir}/wllama.js` } },
+    self: { name: '', location: { href: `file://${dir}/wllama.js` }, addEventListener() {} },
     require,
     __dirname: dir,
     __filename: `${dir}/wllama.js`,
@@ -131,13 +138,21 @@ export function inThreadWorker(scope, { read = codeOf, onCreate = () => {} } = {
   };
 }
 
-export async function withWorker(Worker, fn, target = globalThis) {
-  const saved = Object.getOwnPropertyDescriptor(target, 'Worker');
-  Object.defineProperty(target, 'Worker', {
-    value: Worker,
-    configurable: true,
-    writable: true,
-  });
+export function servingWasm(path, bytes, fetcher = globalThis.fetch) {
+  return (url, init) =>
+    url === path
+      ? Promise.resolve(new Response(bytes, { headers: { 'content-type': 'application/wasm' } }))
+      : fetcher(url, init);
+}
+
+export async function withWorker(Worker, fn, target = globalThis, globals = {}) {
+  const swaps = { Worker, File: lazyFile(target.File), ...globals };
+  const saved = Object.keys(swaps).map((name) => [
+    name,
+    Object.getOwnPropertyDescriptor(target, name),
+  ]);
+  for (const [name, value] of Object.entries(swaps))
+    Object.defineProperty(target, name, { value, configurable: true, writable: true });
   const make = URL.createObjectURL;
   const urls = [];
   URL.createObjectURL = (blob) => {
@@ -151,8 +166,9 @@ export async function withWorker(Worker, fn, target = globalThis) {
   } finally {
     URL.createObjectURL = make;
     for (const url of urls) created.delete(url);
-    if (saved) Object.defineProperty(target, 'Worker', saved);
-    else delete target.Worker;
+    for (const [name, descriptor] of saved)
+      if (descriptor) Object.defineProperty(target, name, descriptor);
+      else delete target[name];
   }
 }
 
@@ -238,4 +254,44 @@ export function rangeBlob(handle, size, options) {
     arrayBuffer: () => reader.read(start, start + length),
   });
   return Object.assign(view(0, size), { clear: reader.clear });
+}
+
+const lazy = (part) => typeof part?.arrayBuffer === 'function' && !(part instanceof Blob);
+
+export function joinedBlob(parts) {
+  const pieces = parts.map((p) => (lazy(p) ? p : new Blob([p])));
+  const view = (start, length) => ({
+    size: length,
+    slice(from = 0, to = length) {
+      const a = Math.max(0, Math.min(length, from));
+      const b = Math.max(a, Math.min(length, to));
+      return view(start + a, b - a);
+    },
+    async arrayBuffer() {
+      const out = new Uint8Array(length);
+      let base = 0;
+      for (const piece of pieces) {
+        const from = Math.max(start, base);
+        const to = Math.min(start + length, base + piece.size);
+        if (to > from)
+          out.set(
+            new Uint8Array(await piece.slice(from - base, to - base).arrayBuffer()),
+            from - start
+          );
+        base += piece.size;
+      }
+      return out.buffer;
+    },
+  });
+  return view(
+    0,
+    pieces.reduce((sum, p) => sum + p.size, 0)
+  );
+}
+
+export function lazyFile(Real) {
+  return function File(parts, name, options) {
+    if (!parts.some(lazy)) return new Real(parts, name, options);
+    return Object.assign(joinedBlob(parts), { name });
+  };
 }

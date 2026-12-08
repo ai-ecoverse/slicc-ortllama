@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -10,6 +10,7 @@ import { createRuntime, startServer } from '../../src/index.js';
 import { chatMeta, decisionMeta, ggufBytes, ggufCache, projectorMeta } from './gguf.mjs';
 
 const WORKER = `
+self.addEventListener('message', () => {});
 onmessage = async (e) => {
   if (e.data.verb !== 'init') return;
   global.Worker = 'leaked';
@@ -23,6 +24,7 @@ onmessage = async (e) => {
     waitAsync: typeof Atomics.waitAsync,
     os: typeof require('node:os').cpus,
     error: typeof GPUValidationError,
+    random: require('crypto').randomFillSync(new Uint8Array(new SharedArrayBuffer(16))).some(Boolean),
   });
 };`;
 
@@ -69,7 +71,22 @@ async function fakeCompletion(log, params, proxy = null) {
   })();
 }
 
-function fakeWllama(log) {
+const GLUE = 'var Module = {};';
+
+function wasmWithGlue(code) {
+  const name = Buffer.from('wllama_js');
+  const body = Buffer.concat([Buffer.from([name.length]), name, Buffer.from(code)]);
+  return Buffer.concat([Buffer.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0, body.length]), body]);
+}
+
+async function fakeWllamaDir() {
+  const dir = await mkdtemp(join(tmpdir(), 'fake-wllama-'));
+  await mkdir(join(dir, 'wasm'));
+  await writeFile(join(dir, 'wasm', 'wllama.wasm'), wasmWithGlue(GLUE));
+  return dir;
+}
+
+function fakeWllama(log, dir) {
   class Wllama {
     constructor(paths, config) {
       log.paths = paths;
@@ -85,6 +102,12 @@ function fakeWllama(log) {
       const resources = this.getWorkerResources();
       resources.noWebGPU = true;
       log.resources = { ...resources, noWebGPU: resources.noWebGPU };
+      const compiled = await WebAssembly.compileStreaming(
+        fetch(resources.wasmPath, { credentials: 'same-origin' })
+      );
+      log.glue = Buffer.from(
+        WebAssembly.Module.customSections(compiled, 'wllama_js')[0]
+      ).toString();
       log.heads = [];
       for (const blob of blobs)
         log.heads.push(Buffer.from(await blob.slice(0, 4).arrayBuffer()).toString());
@@ -116,7 +139,7 @@ function fakeWllama(log) {
       this.worker?.terminate();
     }
   }
-  const url = pathToFileURL(join(tmpdir(), 'fake-wllama', 'index.js')).href;
+  const url = pathToFileURL(join(dir, 'index.js')).href;
   return async () => ({ module: { Wllama }, url });
 }
 
@@ -174,6 +197,7 @@ describe('gguf engine plumbing on a fake wllama', () => {
   const log = { chat: [], systemone: [], chunks: CHUNKS };
   let server;
   let runtime;
+  let dir;
   const exitCode = process.exitCode;
   const hadWorker = Object.hasOwn(globalThis, 'Worker');
 
@@ -190,7 +214,8 @@ describe('gguf engine plumbing on a fake wllama', () => {
       'test/xn-GGUF': { 'model.q8.gguf': ggufBytes({ 'xn.tensor': 'x' }) },
     });
     const base = createCatalog({ cache, home: cache, config: { aliases: {} } });
-    const library = fakeWllama(log);
+    dir = await fakeWllamaDir();
+    const library = fakeWllama(log, dir);
     const gpus = fakeGpu(log);
     const catalog = {
       ...base,
@@ -213,7 +238,10 @@ describe('gguf engine plumbing on a fake wllama', () => {
     });
     server = await startServer({ env: {}, port: 0, catalog, runtime });
   });
-  after(() => server?.close());
+  after(async () => {
+    await server?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
 
   const post = (path, body) =>
     fetch(`${server.url}${path}`, {
@@ -284,11 +312,15 @@ describe('gguf engine plumbing on a fake wllama', () => {
     assert.deepEqual(log.ready, {
       verb: 'ready',
       gpu: true,
-      dir: join(tmpdir(), 'fake-wllama', 'wasm'),
+      dir: join(dir, 'wasm'),
       waitAsync: 'undefined',
       os: 'function',
       error: 'function',
+      random: true,
     });
+    assert.equal(log.glue, GLUE);
+    assert.equal(log.resources.wasmPath, join(dir, 'wasm', 'wllama.wasm'));
+    await assert.rejects(fetch(log.resources.wasmPath));
     assert.equal(process.exitCode, exitCode);
     assert.equal(Object.hasOwn(globalThis, 'Worker'), hadWorker);
   });

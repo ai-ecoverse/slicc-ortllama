@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { openWllama } from '../../src/engines/gguf/load.js';
 
 const MIB = 2 ** 20;
+const RealFile = globalThis.File;
 const byteAt = (position) => position % 251;
 const PATTERN = Uint8Array.from({ length: 251 * 4096 }, (_, i) => i % 251);
 
@@ -44,7 +45,7 @@ function wllamaLike(access, log) {
     async loadModel([blob]) {
       log.blob = blob;
       log.bad = 0;
-      for (const [from, length] of access(blob.size)) {
+      for (const [from, length] of access(blob.size, blob)) {
         const bytes = new Uint8Array(await blob.slice(from, from + length).arrayBuffer());
         log.bytes = (log.bytes ?? 0) + bytes.length;
         for (let i = 0; i < bytes.length; i += 4093) if (bytes[i] !== byteAt(from + i)) log.bad++;
@@ -91,6 +92,7 @@ async function load(size, access) {
     contextLength: 512,
     library: wllamaLike(access, log),
     wasm: { Suspending() {}, promising() {} },
+    read: async () => new Uint8Array(8),
   });
   await release();
   return { reads, log };
@@ -127,6 +129,39 @@ describe('gguf model files are read in large aligned chunks', () => {
     assert.ok(reads.length < [...far(size)].length / 2, `${reads.length} reads`);
     assert.ok(Math.max(...reads.map((r) => r.length)) <= 64 * MIB);
     assert.equal(reads.at(-1).position + reads.at(-1).length, size);
+  });
+
+  test('a file of 4 GiB or more reads through the virtual shards wllama 4 makes', async () => {
+    const size = 5 * 2 ** 30 + 4321;
+    const cut = 3 * 2 ** 30;
+    const header = new Uint8Array([71, 71, 85, 70]);
+    const shards = [];
+    const { reads, log } = await load(size, (_, blob) => {
+      shards.push(new File([header, blob.slice(0, cut)], 'model-00001-of-00002.gguf'));
+      shards.push(new File([header, blob.slice(cut, size)], 'model-00002-of-00002.gguf'));
+      for (const shard of shards) shard.from = shard === shards[0] ? 0 : cut;
+      return [];
+    });
+    assert.equal(log.bad, 0);
+    assert.deepEqual(
+      shards.map((f) => [f.name, f.size]),
+      [
+        ['model-00001-of-00002.gguf', cut + 4],
+        ['model-00002-of-00002.gguf', size - cut + 4],
+      ]
+    );
+    for (const shard of shards) {
+      const head = new Uint8Array(await shard.slice(0, 8).arrayBuffer());
+      assert.deepEqual([...head.subarray(0, 4)], [...header]);
+      assert.deepEqual(
+        [...head.subarray(4)],
+        [0, 1, 2, 3].map((i) => byteAt(shard.from + i))
+      );
+      const tail = new Uint8Array(await shard.slice(shard.size - MIB).arrayBuffer());
+      assert.equal(tail.at(-1), byteAt(shard.from + shard.size - 5));
+    }
+    assert.ok(Math.max(...reads.map((r) => r.length)) <= 64 * MIB);
+    assert.equal(globalThis.File, RealFile);
   });
 
   test('the chunks are dropped once the model has loaded', async () => {
