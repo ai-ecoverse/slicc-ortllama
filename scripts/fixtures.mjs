@@ -209,6 +209,25 @@ async function parakeetFixtures(instance) {
   return out;
 }
 
+const CODES = { english: 'en', french: 'fr', spanish: 'es' };
+
+async function cohereFixtures(instance) {
+  const out = [];
+  for (const clip of CLIPS) {
+    const language = CODES[clip.detect];
+    const got = await instance.transcribe(await clipAudio(clip), { language });
+    out.push({
+      name: clip.name,
+      file: join(AUDIO, clip.file),
+      text: clip.text,
+      language,
+      wer: +wordErrorRate(clip.text, got.text).toFixed(3),
+      heard: got.text,
+    });
+  }
+  return out;
+}
+
 async function sileroFixtures(instance) {
   const out = [];
   for (const name of VAD_CLIPS) {
@@ -354,6 +373,7 @@ const BUILDERS = {
   base: baseFixtures,
   whisper: whisperFixtures,
   parakeet: parakeetFixtures,
+  'cohere-transcribe': cohereFixtures,
   silero: sileroFixtures,
   kokoro: kokoroFixtures,
   phonon: phononFixtures,

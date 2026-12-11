@@ -1,3 +1,4 @@
+import { cohere } from './cohere.js';
 import { decoder } from './decoder/index.js';
 import { embedding } from './embedding.js';
 import { gguf, ggufDecisions } from './gguf.js';
@@ -14,6 +15,7 @@ export const ENGINES = [
   jev,
   whisper,
   parakeet,
+  cohere,
   silero,
   kokoro,
   phonon,
