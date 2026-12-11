@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, open, realpath, rm, symlink, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import { cohere } from '../../src/engines/cohere.js';
 import { modelFiles } from '../../src/hf/files.js';
 import { blobDigest, verifyModel, WHOLE_MAX } from '../../src/hf/verify.js';
 import { startServer } from '../../src/index.js';
@@ -28,6 +29,7 @@ async function hubRepo(entries) {
   const paths = {};
   for (const [rel, { content, etag = sha256(content) }] of Object.entries(entries)) {
     paths[rel] = join(blobs, etag);
+    await mkdir(join(snapshot, rel, '..'), { recursive: true });
     await writeFile(paths[rel], content);
     await symlink(paths[rel], join(snapshot, rel));
   }
@@ -123,6 +125,24 @@ describe('ortllama verifies the external data an ONNX graph names', () => {
     });
     const resolved = { files, info: {}, engine: { include: () => ['onnx/*'] } };
     assert.equal(await verifyModel(resolved, { memo: new Map() }), 3);
+  });
+});
+
+test('verifies the alignment tokenizer of a Cohere Transcribe 2 export', async () => {
+  const etag = sha256('{}');
+  const { files } = await hubRepo({
+    'config.json': { content: '{"model_type":"cohere_asr_v2"}' },
+    'onnx/encoder_model_q4.onnx': { content: 'graph' },
+    'alignment_tokenizer/tokenizer.json': { content: '{"truncated', etag },
+  });
+  const resolved = { id: 'o/r', variant: 'q4', files, info: {}, engine: cohere };
+  await assert.rejects(verifyModel(resolved, { memo: new Map() }), (error) => {
+    assert.equal(error.code, 'model_corrupt');
+    assert.ok(
+      error.message.includes('corrupt file alignment_tokenizer/tokenizer.json:'),
+      error.message
+    );
+    return true;
   });
 });
 

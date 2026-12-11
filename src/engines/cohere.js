@@ -71,7 +71,12 @@ export const cohere = {
     return out;
   },
   include(_info, variant) {
-    return ['*.json', `${encoderFile(variant)}*`, `${decoderFile(variant)}*`];
+    return [
+      '*.json',
+      'alignment_tokenizer/*.json',
+      `${encoderFile(variant)}*`,
+      `${decoderFile(variant)}*`,
+    ];
   },
   async load({ backend, files, variant, info, create = openSession }) {
     const [
