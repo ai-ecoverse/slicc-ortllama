@@ -208,8 +208,14 @@ export class RealtimeSession {
         `model ${resolved.id} does not transcribe audio`,
         'session.audio.input.transcription.model'
       );
-    if (this.held?.key !== resolved.key) {
-      const entry = await this.runtime.hold(resolved);
+    const entry = this.held?.key === resolved.key ? this.held : await this.runtime.hold(resolved);
+    try {
+      entry.instance.validate?.({ language: config.language, prompt: config.prompt });
+    } catch (error) {
+      if (entry !== this.held) this.runtime.unhold(entry);
+      throw invalid(error.message, `session.audio.input.transcription.${error.param}`);
+    }
+    if (entry !== this.held) {
       if (this.held) this.runtime.unhold(this.held);
       this.held = entry;
     }
