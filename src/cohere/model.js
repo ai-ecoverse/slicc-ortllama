@@ -16,6 +16,26 @@ function abortError(signal) {
     : new DOMException('the request was aborted', 'AbortError');
 }
 
+export function dither(samples, amount) {
+  if (!(amount > 0)) return samples;
+  const out = Float32Array.from(samples);
+  let state = samples.length >>> 0 || 1;
+  const next = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return (((t ^ (t >>> 14)) >>> 0) + 1) / 4294967297;
+  };
+  for (let i = 0; i < out.length; i += 2) {
+    const radius = Math.sqrt(-2 * Math.log(next()));
+    const angle = 2 * Math.PI * next();
+    out[i] += amount * radius * Math.cos(angle);
+    if (i + 1 < out.length) out[i + 1] += amount * radius * Math.sin(angle);
+  }
+  return out;
+}
+
 export function splitAudio(audio, preprocessor) {
   const rate = preprocessor.sampling_rate;
   const size = Math.max(1, Math.round((preprocessor.max_audio_clip_s ?? 35) * rate));
@@ -196,7 +216,7 @@ export function createCohere({
   }
 
   async function encode(samples) {
-    const { features: data, valid } = features.compute(samples);
+    const { features: data, valid } = features.compute(dither(samples, preprocessor.dither));
     const out = await encoder.run({
       [inputName]: new ort.Tensor('float32', data.subarray(0, valid * features.mels), [
         1,

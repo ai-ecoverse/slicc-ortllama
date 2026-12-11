@@ -153,6 +153,13 @@ describe('Cohere Transcribe 2 over HTTP and realtime', { skip }, () => {
     }
   });
 
+  test('hears nothing in long digital silence', async () => {
+    const silence = encodePcm16(new Float32Array(16000 * 30));
+    const wav = concat([wavHeader(16000, silence.length), silence]);
+    const json = await (await post({ language: 'en' }, wav, 'silence.wav')).json();
+    assert.equal(json.text, '');
+  });
+
   test('cuts audio over 35 seconds into chunks at a quiet point', async () => {
     const { samples, rate } = decodeWav(await readFile(new URL('audio/lighthouse.wav', SHIPPED)));
     const twice = new Float32Array(samples.length * 2);
