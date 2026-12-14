@@ -195,9 +195,8 @@ export function formatTimestamp(seconds) {
 }
 
 export function rebasedTimes(times) {
-  const ts = times.map((t) => f32(t));
-  const last = ts[ts.length - 1];
-  const dt = ts.map((t) => f32(t - last));
+  const last = times[times.length - 1];
+  const dt = times.map((t) => f32(t - last));
   return dt.map((d) => f32(d - dt[0]));
 }
 

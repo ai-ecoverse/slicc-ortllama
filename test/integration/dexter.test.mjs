@@ -32,6 +32,75 @@ async function check(env) {
   return { status, report: JSON.parse(out) };
 }
 
+const post = (url, body) =>
+  fetch(`${url}/v1/dexter/step`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  });
+
+const history = () => Array.from({ length: 60 }, () => [0.5, 0.5, 0, 0, 0]);
+const clock = (origin = 0) => Array.from({ length: 60 }, (_, i) => origin + i / 30);
+
+describe('Dexter step requests without the model', () => {
+  let server;
+  let cache;
+
+  before(async () => {
+    cache = await mkdtemp(join(tmpdir(), 'ortllama-dexter-empty-'));
+    server = await startServer({
+      env: {
+        ...process.env,
+        HF_HUB_CACHE: cache,
+        ORTLLAMA_HOME: cache,
+        ORTLLAMA_API_KEY: '',
+        ORTLLAMA_MODEL_PATH: '',
+      },
+      port: 0,
+    });
+  });
+  after(async () => {
+    await server?.close();
+    await rm(cache, { recursive: true, force: true });
+  });
+
+  const frames = ['data:image/png;base64,', 'data:image/png;base64,'];
+
+  test('refuses a short history and a cursor outside the capture', async () => {
+    const short = await post(server.url, {
+      task: 'x',
+      frames,
+      states: history().slice(1),
+      times: clock(),
+    });
+    assert.equal(short.status, 400);
+    assert.equal((await short.json()).error.param, 'states');
+    const states = history();
+    states[59] = [1.5, 0.5, 0, 0, 0];
+    const outside = await post(server.url, { task: 'x', frames, states, times: clock() });
+    assert.equal(outside.status, 400);
+    assert.match((await outside.json()).error.message, /between 0 and 1/);
+  });
+
+  test('takes epoch timestamps and names the download for an uncached model', async () => {
+    const res = await post(server.url, {
+      task: 'x',
+      frames,
+      states: history(),
+      times: clock(1735689600),
+    });
+    assert.equal(res.status, 404);
+    assert.match((await res.json()).error.message, /hf download ai-ecoverse\/Dexter-1-0\.8B-ONNX/);
+  });
+
+  test('reads bodies past the default 16 MiB limit', async () => {
+    const body = JSON.stringify({ task: '', frames: ['x'.repeat(20 * 2 ** 20), 'x'] });
+    const res = await post(server.url, body);
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.param, 'task');
+  });
+});
+
 describe('Dexter-1 steps', { skip }, () => {
   let server;
   let fixture;
@@ -105,15 +174,17 @@ describe('Dexter-1 steps', { skip }, () => {
     assert.equal(body.usage.input_tokens, 1113);
   });
 
-  test('refuses a short history and frames of different sizes', async () => {
-    const short = await step({
-      task: 'x',
-      frames,
-      states: fixture.states.slice(1),
-      times: fixture.times,
-    });
-    assert.equal(short.status, 400);
-    assert.equal((await short.json()).error.param, 'states');
+  test('answers the same step with epoch timestamps', async () => {
+    const epoch = fixture.times.map((t) => t + 1735689600);
+    const res = await step({ task: fixture.task, frames, states: fixture.states, times: epoch });
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    assert.equal(body.gesture, fixture.gesture);
+    assert.ok(Math.abs(body.pixel[0] - fixture.pointer_px[0]) <= 3);
+    assert.ok(Math.abs(body.pixel[1] - fixture.pointer_px[1]) <= 3);
+  });
+
+  test('refuses frames of different sizes', async () => {
     const small = `data:image/png;base64,${(await readFile(join(FIXTURES, 'ai-ecoverse', 'Dexter-1-0.8B-ONNX/form-1366x768-0.png'))).toString('base64')}`;
     const mixed = await step({
       task: 'x',
