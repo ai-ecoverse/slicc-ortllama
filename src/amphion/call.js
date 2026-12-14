@@ -1,0 +1,229 @@
+import { decodeCall, message, prompt, toolOptions } from './text.js';
+
+export const SAMPLES = 2560;
+export const CONTEXT = 3500;
+
+function rms(pcm) {
+  let sum = 0;
+  for (const x of pcm) sum += x * x;
+  return Math.sqrt(sum / pcm.length);
+}
+
+function turns(preset) {
+  let voiced = 0;
+  let gap = Infinity;
+  let over = 0;
+  let pending = false;
+  const scores = [];
+  const recent = [];
+  return {
+    observe(level, frame, speaking) {
+      voiced = level >= 0.01 ? voiced + 1 : 0;
+      gap = voiced >= 3 ? 0 : gap + 1;
+      over = level >= 0.02 ? over + 1 : 0;
+      if (speaking) {
+        recent.push(frame);
+        if (recent.length > 25) recent.shift();
+      }
+    },
+    bias() {
+      const [min, max] = preset.bias_window;
+      return gap >= min && gap <= max ? preset.start_pad_bias : 0;
+    },
+    due: () => gap >= 20 && Number.isFinite(gap),
+    answered() {
+      gap = Infinity;
+    },
+    interrupt(probability) {
+      scores.push(probability);
+      if (scores.length > preset.yield_window) scores.shift();
+      const p = 1 - scores.reduce((keep, score) => keep * (1 - score), 1);
+      pending ||= p >= preset.yield_threshold;
+      return over >= preset.min_user_speech_frames && (pending || over >= 8);
+    },
+    finish() {
+      const replay = recent.slice(-Math.max(1, over + 2));
+      recent.length = 0;
+      pending = false;
+      scores.length = 0;
+      return replay;
+    },
+  };
+}
+
+export async function startCall(graphs, features, config, vocab, options = {}) {
+  const { tools = [], instructions, emit = () => {}, progress = () => {} } = options;
+  const { pad, header, end, tool } = config;
+  const turn = turns(config.preset);
+  const decode = vocab.decoder();
+  const allowTools = tools.length > 0;
+  const { choices, routes, definitions } = toolOptions(vocab, tools, options.routeTools);
+  const waiting = new Set();
+  const pending = [];
+  let previous = pad;
+  let speaking = false;
+  let replay;
+  let closed = false;
+  let busy = false;
+  let callId = 0;
+  let textId = 0;
+  let resultWait = Infinity;
+  let decide = true;
+
+  async function insert(ids) {
+    for (const id of ids) await graphs.step(id, { skip: true });
+  }
+
+  function send(text) {
+    if (closed) return false;
+    pending.push({ role: 'user', text: `[USER TEXT #${++textId}] ${text.slice(0, 512)}` });
+    return true;
+  }
+
+  function result(id, text, failed = false) {
+    if (closed || !waiting.delete(id)) return false;
+    pending.push({
+      role: 'tool',
+      text: `result ${failed ? 'failed' : 'done'}\n${text.slice(0, 512)}`,
+    });
+    return true;
+  }
+
+  function dispatch(call, raw) {
+    previous = end;
+    const key = ++callId;
+    waiting.add(key);
+    if (call) emit({ type: 'tool_call', id: key, ...call });
+    else {
+      emit({ type: 'tool_rejected', id: key, raw });
+      result(key, 'Invalid tool call. No action was taken.', true);
+    }
+  }
+
+  async function route() {
+    decide = false;
+    const path = await graphs.choose(tool, routes);
+    if (path === routes.at(-1)) return false;
+    await insert([tool, ...path]);
+    dispatch({ name: tools[routes.indexOf(path)].name, arguments: {} });
+    return true;
+  }
+
+  function finish(interrupted) {
+    const tail = decode();
+    if (tail && !interrupted) emit({ type: 'text', delta: tail });
+    const frames = turn.finish();
+    if (interrupted) replay = frames;
+    if (speaking) emit({ type: interrupted ? 'interrupt' : 'end' });
+    speaking = false;
+  }
+
+  async function accept(token) {
+    if (token === header[0]) {
+      resultWait = Infinity;
+      finish(false);
+      turn.answered();
+      await insert(header.slice(0, -1));
+      const first = await graphs.step(header.at(-1), {
+        bias: -Infinity,
+        allowTools: allowTools && !routes,
+      });
+      if (routes && decide && (await route())) return;
+      token = first.token;
+      if (token !== tool && token !== end) {
+        speaking = true;
+        emit({ type: 'start' });
+      }
+    }
+    previous = token;
+    if (token === tool) {
+      finish(false);
+      const { call, raw } = await decodeCall(graphs, config, vocab, tools, choices);
+      dispatch(call, raw);
+    } else if (token === end) finish(false);
+    else if (speaking && token !== pad) {
+      const delta = decode(token);
+      if (delta) emit({ type: 'text', delta });
+    }
+  }
+
+  async function readPending() {
+    if (pending.length && previous !== end && !speaking && !replay) {
+      const { role, text } = pending.shift();
+      await insert(message(config, vocab, role, text));
+      decide = role === 'user';
+      resultWait = role === 'user' ? 0 : 16;
+    }
+  }
+
+  async function slot(frame, level) {
+    await readPending();
+    turn.observe(level, frame, speaking);
+    if (level >= 0.02) decide = true;
+    const { token, probability } = await graphs.step(previous, {
+      frame,
+      allowTools: allowTools && !routes,
+      closed: !replay && (previous === pad || (!speaking && previous !== end)),
+      yielded: !!replay,
+      bias: speaking ? 0 : turn.bias(),
+    });
+    if (replay) {
+      for (const sample of [...replay, frame])
+        await graphs.step(pad, { frame: sample, closed: true, skip: true });
+      replay = null;
+    } else if (speaking && turn.interrupt(probability)) {
+      previous = pad;
+      finish(true);
+    } else {
+      if (level >= 0.01) resultWait = Infinity;
+      const force = !speaking && token === pad && (turn.due() || resultWait <= 0);
+      resultWait--;
+      await accept(force ? header[0] : token);
+    }
+    return probability;
+  }
+
+  function close() {
+    closed = true;
+    if (!busy) graphs.close();
+  }
+
+  try {
+    await graphs.prime();
+    if (new Set(definitions.map((fn) => fn.name)).size !== definitions.length)
+      throw new Error('Duplicate tool name');
+    const ids = prompt(config, vocab, definitions, instructions);
+    for (const [i, id] of ids.entries()) {
+      await graphs.step(id, { skip: true });
+      if (i % 8 === 0) progress((i + 1) / ids.length);
+    }
+  } catch (error) {
+    close();
+    throw error;
+  }
+
+  return {
+    send,
+    result,
+    close,
+    async push(pcm) {
+      if (closed || busy) throw new Error('Call is closed or busy');
+      if (pcm.length !== SAMPLES) throw new RangeError('Expected 2560 mono samples at 16 kHz');
+      busy = true;
+      try {
+        const encoded = await graphs.encode(features(pcm));
+        const first = await slot(encoded.subarray(0, 1024), rms(pcm.subarray(0, 1280)));
+        const second = await slot(encoded.subarray(1024), rms(pcm.subarray(1280)));
+        if (graphs.position >= CONTEXT) {
+          finish(false);
+          close();
+          emit({ type: 'limit' });
+        }
+        return [first, second];
+      } finally {
+        busy = false;
+        if (closed) graphs.close();
+      }
+    },
+  };
+}

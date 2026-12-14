@@ -231,6 +231,28 @@ Audio is `audio/pcm` at 8–48 kHz (24 kHz by default). Turns are detected by `s
 - **Models.** `realtime-transcribe` is Whisper; a session's `transcription.model` may name any transcription model, such as a Parakeet TDT export, whose final transcript follows the end of speech after 0.1 s on the host CPU, as does Cohere Transcribe 2 Nano's. A language or prompt the session's model cannot take is refused at `session.update`, with an `error` whose `param` is `session.audio.input.transcription.language` or `.prompt`, and the session keeps its settings.
 - **Memory.** The transcription model and the one Silero VAD session that all sockets share stay loaded while a session is open, so open realtime sessions can push the number of loaded models past `ORTLLAMA_MAX_LOADED`.
 
+### AmphionLive browser calls
+
+From a checkout with `npm ci`, use the [AmphionLive WebGPU export](https://huggingface.co/mohsenvand/AmphionLive-1.0-WebGPU) in the Hugging Face cache.
+
+```sh
+hf download mohsenvand/AmphionLive-1.0-WebGPU --include 'shared/*' '1.7B/*' '4B/*' 'talker/*'
+hf download onnx-community/whisper-base --include config.json generation_config.json preprocessor_config.json tokenizer.json onnx/encoder_model_quantized.onnx onnx/decoder_model_merged_quantized.onnx
+node demo/amphion/server.mjs
+```
+
+Open [the demo](http://localhost:4397) in a WebGPU browser. Pick the Thinker beside **AmphionLive** before starting a call. The selector lists complete bundles in the same verified snapshot. The first call transfers about 4.17 GB with 1.7B or 5.73 GB with 4B, including Dots Talker and captions. The browser caches the weights when storage permits and reuses the speech models across Thinkers. Omit `'4B/*'` for a smaller installation or set `AMPHION_MODEL=mohsenvand/AmphionLive-1.0-WebGPU:4B` to start with 4B selected. The export also contains `0.6B/*` and `9B/*`. Set `PORT` to change the loopback port. Remote microphone access needs HTTPS.
+
+When upgrading an existing deployment, set `AMPHION_PREVIOUS` to the previous cached model ID including its revision and variant. The server reuses the browser cache URLs for files pointing to the same verified blobs in both snapshots.
+
+**Start call** opens the microphone once the model is ready. Speak over a reply to interrupt it. **Try a tool** sends a text request to the model, with or without a live call. The page handles only the local clock and a six-sided die and shows each call and its result. The 4-bit checkpoints can mishear speech, particularly the 0.6B model. Audio stays on the device.
+
+The transcript shows your speech alongside streaming replies and tool results. A separate [Whisper Base](https://huggingface.co/onnx-community/whisper-base) worker captions echo-filtered microphone audio locally and updates each line after a pause. The Thinker hears the audio directly and may interpret it differently. Captions are for display only. If Whisper is absent the call still works. Set `AMPHION_CAPTIONS` to pin the cached `onnx-community/whisper-base@revision:q8` model or to an empty string to disable captions.
+
+The [Dots Talker](https://huggingface.co/mohsenvand/AmphionLive-1.0-WebGPU/tree/main/talker) runs in its own worker. It speaks the Thinker's text in the Amphion Female voice, streaming 160 ms blocks at 48 kHz through Web Audio. Interruptions cancel scheduled playback and discard the interrupted turn's acoustic state. Snapshots without a Talker use eSpeak NG. The page shows which voice is loaded. Alongside browser echo cancellation, a filter compares each 80 ms of microphone audio with up to 320 ms of recent playback to remove delayed copies before interruption detection and inference. Headphones can help in reverberant rooms.
+
+The `amphionlive` engine exposes `duplex` through the library. Each `await instance.call({ tools, instructions, emit })` has its own encoder, fusion, attention and interruption state. Await `call.push(pcm)` for each consecutive 2,560-sample mono Float32 block at 16 kHz, including silence during replies. Each block gives two 80 ms frames. Use `call.send(text)` to insert a user message. The callback receives `start`, `text` (with `delta`), `end`, `interrupt`, `tool_call`, `tool_rejected` and `limit` events. Supply tools as function definitions with `name`, `description` and `parameters`. For tools without parameters, the demo sets `routeTools: true` so the model selects a function or a spoken answer before responding. This reserves the name `answer`. Check the requested name and string arguments before executing a tool, then return its result with `call.result(id, text, failed)` while audio continues. Close the call with `call.close()`. A call ends at the block that reaches 3,500 model positions, including instructions, messages and tool tokens.
+
 ### Speech
 
 `POST /v1/audio/speech` takes `{ model, input, voice, response_format, speed, instructions }`, on [Kokoro-82M](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX) and on [Phonon 31m English](#phonon).
