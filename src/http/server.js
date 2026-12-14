@@ -188,7 +188,8 @@ export function createHandler(routes, options = {}) {
       if (!route.public && !authorized(req, options.apiKey))
         throw new HttpError(401, 'missing or wrong API key', { code: 'invalid_api_key' });
       const read = route.raw ? readBody : readJson;
-      const body = req.method === 'POST' ? await read(req, options.maxBody) : undefined;
+      const body =
+        req.method === 'POST' ? await read(req, route.maxBody ?? options.maxBody) : undefined;
       const result = await route.handle({ req, url, body, signal: controller.signal });
       await respond(res, result, { cors, send, signal: controller.signal });
     } catch (error) {

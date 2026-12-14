@@ -31,8 +31,13 @@ export async function readFixtures(path, { optional = false } = {}) {
     throw error;
   }
   const { fixtures, ...about } = JSON.parse(text);
-  for (const f of fixtures)
+  for (const f of fixtures) {
     if (f.file) f.audio = (await readFile(join(dirname(path), f.file))).toString('base64');
+    if (f.frames)
+      f.frames = await Promise.all(
+        f.frames.map(async (rel) => new Uint8Array(await readFile(join(dirname(path), rel))))
+      );
+  }
   return { path, about, fixtures };
 }
 

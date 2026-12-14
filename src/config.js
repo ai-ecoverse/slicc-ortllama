@@ -11,6 +11,7 @@ export const ROLES = [
   'speech',
   'vad',
   'embed',
+  'computer-use',
 ];
 
 export const DEFAULT_ALIASES = {
@@ -22,6 +23,7 @@ export const DEFAULT_ALIASES = {
   vad: 'onnx-community/silero-vad',
   speech: 'onnx-community/Kokoro-82M-v1.0-ONNX',
   embed: 'onnx-community/embeddinggemma-2-ONNX',
+  'computer-use': 'ai-ecoverse/Dexter-1-0.8B-ONNX:q8',
 };
 
 export const DEFAULT_PORT = 11435;

@@ -16,6 +16,7 @@ const ROUTES = {
   transcription: 'POST /v1/audio/transcriptions',
   speech: 'POST /v1/audio/speech',
   embeddings: 'POST /v1/embeddings',
+  dexter: 'POST /v1/dexter/step',
 };
 
 export function routeHint(resolved) {
