@@ -1,4 +1,26 @@
-export function speech(talker, send, schedule = (step) => step()) {
+export function speech(talker, send, schedule) {
+  return streamTurns(
+    talker,
+    (epoch, pcm) => {
+      if (pcm) send({ type: 'pcm', epoch, pcm, rate: talker.sampleRate }, [pcm.buffer]);
+      else send({ type: 'complete', epoch });
+    },
+    schedule
+  );
+}
+
+export function forwardPatches(acoustic, port) {
+  const render = streamTurns(acoustic, (epoch, patch) => {
+    if (patch) port.postMessage({ type: 'patch', epoch, delta: patch }, [patch.buffer]);
+    else port.postMessage({ type: 'end', epoch });
+  });
+  return (event) => {
+    if (event.type === 'cancel' || event.type === 'begin') port.postMessage(event);
+    return render(event);
+  };
+}
+
+function streamTurns(model, send, schedule = (step) => step()) {
   let active;
   let queue = Promise.resolve();
 
@@ -11,7 +33,7 @@ export function speech(talker, send, schedule = (step) => step()) {
   return ({ type, epoch, delta = '' }) => {
     if (type === 'cancel' || type === 'begin') {
       cancel();
-      if (type === 'begin') active = talker.turn();
+      if (type === 'begin') active = model.turn();
       return queue;
     }
     const turn = active;
@@ -20,15 +42,15 @@ export function speech(talker, send, schedule = (step) => step()) {
       if (!turn || turn !== active) return;
       const chunks = turn.append(delta, final);
       while (turn === active) {
-        const { done, value: pcm } = await schedule(() => chunks.next());
+        const { done, value } = await schedule(() => chunks.next());
         if (done || turn !== active) break;
-        if (!pcm.length || !pcm.every(Number.isFinite)) throw new Error('Invalid speech audio');
-        send({ type: 'pcm', epoch, pcm, rate: talker.sampleRate }, [pcm.buffer]);
+        if (!value.length || !value.every(Number.isFinite)) throw new Error('Invalid speech audio');
+        send(epoch, value);
       }
       if (final && turn === active) {
         turn.close();
         active = null;
-        send({ type: 'complete', epoch });
+        send(epoch);
       }
     });
     return queue;

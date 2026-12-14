@@ -110,12 +110,6 @@ h1 {
   padding: 8px 10px;
   border-radius: 9px;
 }
-#size:enabled {
-  cursor: pointer;
-}
-#size:enabled:hover {
-  border-color: #42806a;
-}
 .intro {
   color: var(--secondary);
   font-size: clamp(16px, 1.8vw, 18px);
@@ -230,6 +224,12 @@ select:focus-visible {
   outline: 3px solid #409ffa;
   outline-offset: 3px;
 }
+select:enabled {
+  cursor: pointer;
+}
+:is(#size, #captions):enabled:hover {
+  border-color: #42806a;
+}
 .controls button {
   height: 54px;
   border-radius: 35px;
@@ -313,6 +313,20 @@ select:focus-visible {
   justify-content: space-between;
   margin-bottom: 16px;
   min-height: 26px;
+}
+.transcript {
+  gap: 10px;
+  flex-wrap: wrap;
+}
+#captions {
+  margin-right: auto;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid var(--line);
+  color: #26684f;
+  background: transparent;
+  border-radius: 7px;
 }
 .heading span,
 #clear {

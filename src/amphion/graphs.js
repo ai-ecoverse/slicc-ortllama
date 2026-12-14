@@ -10,7 +10,7 @@ function outputLocations({ name, states }) {
     readout: { logits: 'cpu', hidden: 'gpu-buffer' },
     'patch-encoder': { embedding: 'gpu-buffer' },
     'talker-llm-24': { hidden: 'cpu', eos: 'cpu' },
-    flow: { result: 'cpu' },
+    flow: { result: 'gpu-buffer' },
     'vocoder-5': { pcm: 'cpu' },
   };
   return { ...targets, ...(outputs[name] ?? { y: 'gpu-buffer' }) };

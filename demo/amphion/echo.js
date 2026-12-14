@@ -44,17 +44,63 @@ export function echoFilter() {
       const mic = pcm.subarray(i, i + frame);
       const energy = power(mic);
       if (!energy) continue;
-      const start = subtractEcho(mic, history, i, maxDelay + i, energy, 0.5);
+      const start = subtractEcho(mic, history, i, maxDelay + i, energy, 0.16);
       if (start === undefined) continue;
       let residual = power(mic);
-      for (let tap = 0; tap < 2 && residual >= energy * 0.1; tap++) {
-        if (
-          subtractEcho(mic, history, Math.max(i, start - 480), start, residual, 0.2) === undefined
-        )
-          break;
+      const first = Math.max(i, start - 640);
+      const last = Math.min(maxDelay + i, start + 640);
+      for (let tap = 0; tap < 7 && residual >= energy * 0.15; tap++) {
+        if (subtractEcho(mic, history, first, last, residual, 0.1) === undefined) break;
         residual = power(mic);
       }
-      if (residual < energy * 0.1) mic.fill(0);
+      if (residual < energy * 0.15) mic.fill(0);
     }
+  };
+}
+
+export function inputQueue() {
+  const blocks = [];
+  let tail = false;
+  let quiet;
+
+  function enqueue(block) {
+    if (blocks.length >= 18) {
+      const silence = blocks.findIndex((item) => item.level < 0.005);
+      blocks.splice(Math.max(0, silence), 1);
+    }
+    blocks.push(block);
+  }
+
+  function resume() {
+    tail = false;
+    if (quiet) enqueue(quiet);
+    quiet = null;
+  }
+
+  return {
+    get length() {
+      return blocks.length;
+    },
+    shift: () => blocks.shift(),
+    clear() {
+      blocks.length = 0;
+      quiet = null;
+      tail = false;
+    },
+    playbackTail() {
+      tail = true;
+    },
+    resume,
+    push(pcm, level, utterance) {
+      const block = { pcm, level, utterance };
+      if (tail && level < 0.003 && !pcm.some((sample) => Math.abs(sample) >= 0.01)) {
+        if (!quiet) {
+          quiet = block;
+          return;
+        }
+        quiet = null;
+      } else resume();
+      enqueue(block);
+    },
   };
 }

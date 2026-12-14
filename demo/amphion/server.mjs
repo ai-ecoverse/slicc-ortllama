@@ -4,8 +4,10 @@ import { createServer } from 'node:http';
 import { extname } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { externalFiles } from '../../src/engines/external.js';
 import { verifyModel } from '../../src/hf/verify.js';
 import { openCatalog } from '../../src/index.js';
+import { captionGraphs } from './transcribe.js';
 
 const root = new URL('./', import.meta.url);
 const assets = new Map();
@@ -32,7 +34,10 @@ for (const name of [
   'amphion/call',
   'amphion/talker',
   'amphion/text',
+  'cohere/model',
+  'cohere/align',
   'parakeet/features',
+  'parakeet/model',
   'whisper/mel',
   'whisper/languages',
   'whisper/model',
@@ -83,7 +88,39 @@ async function register(models, resolved, names, prior) {
   return { revision, revisions, chunk, sizes };
 }
 
-export async function demoServer(catalog, id, previous, captionId) {
+async function registerCaptions(models, resolved) {
+  const { engine, variant, files, revision } = resolved;
+  const cohere = engine.name === 'cohere-transcribe' && ['q4', 'q4f16'].includes(variant);
+  if (!revision || !(cohere || (engine.name === 'whisper' && variant === 'q8')))
+    throw new Error('Expected cached q8 Whisper or q4 or q4f16 Cohere Transcribe 2');
+  const names = [
+    'config.json',
+    'generation_config.json',
+    'preprocessor_config.json',
+    'tokenizer.json',
+  ];
+  if (cohere)
+    names.push(
+      'processor_config.json',
+      'tokenizer_config.json',
+      'alignment_tokenizer/tokenizer.json',
+      'alignment_tokenizer/tokenizer_config.json'
+    );
+  for (const graph of captionGraphs(variant)) {
+    names.push(graph);
+    for (const part of await externalFiles(files, graph)) {
+      if (part !== graph + '_data') throw new Error('Unexpected caption weights file');
+      names.push(part);
+    }
+  }
+  return {
+    ...(await register(models, resolved, names)),
+    engine: cohere ? 'cohere' : 'whisper',
+    variant,
+  };
+}
+
+export async function demoServer(catalog, id, previous, captionIds) {
   const resolved = await catalog.resolve(id);
   const { engine, info, variant, revision, files } = resolved;
   if (engine.name !== 'amphionlive' || !revision)
@@ -92,27 +129,32 @@ export async function demoServer(catalog, id, previous, captionId) {
   const models = new Map();
   const manifests = new Map();
   const variants = {};
-  let captions;
-  if (captionId) {
-    const whisper = await catalog.resolve(captionId);
-    if (whisper.engine.name !== 'whisper' || whisper.variant !== 'q8' || !whisper.revision)
-      throw new Error('Expected a cached q8 Whisper model');
-    captions = await register(models, whisper, [
-      'config.json',
-      'generation_config.json',
-      'preprocessor_config.json',
-      'tokenizer.json',
-      'onnx/encoder_model_quantized.onnx',
-      'onnx/decoder_model_merged_quantized.onnx',
-    ]);
+  const captioners = new Map();
+  const captionSizes = {};
+  for (const name of captionIds?.split(',') ?? []) {
+    if (!name.trim()) continue;
+    const data = await registerCaptions(models, await catalog.resolve(name.trim()));
+    if (captioners.has(data.engine)) throw new Error('Duplicate caption engine');
+    captioners.set(data.engine, data);
+    captionSizes[data.engine] = Object.values(data.sizes).reduce((a, b) => a + b, 0);
   }
+  const first = captioners.keys().next().value;
   for (const size of info.variants) {
     if (size !== variant && (await engine.missing(files, info, size)).length) continue;
     const choice = { ...resolved, variant: size };
     const data = await register(models, choice, engine.include(info, size), prior);
-    const bytes = [...Object.values(data.sizes), ...Object.values(captions?.sizes ?? {})];
-    variants[size] = bytes.reduce((a, b) => a + b, 0);
-    manifests.set(size, { ...data, variant: size, talker: info.talker, captions, variants });
+    variants[size] = Object.values(data.sizes).reduce((a, b) => a + b, 0);
+    manifests.set(size, { ...data, variant: size, talker: info.talker });
+  }
+  function describe(params) {
+    const manifest = manifests.get(params.get('variant') ?? variant);
+    const key = params.get('captions') ?? first;
+    const captions = captioners.get(key);
+    if (!manifest || (key !== undefined && !captions)) return;
+    const totals = Object.fromEntries(
+      Object.entries(variants).map(([name, bytes]) => [name, bytes + (captionSizes[key] ?? 0)])
+    );
+    return { ...manifest, variants: totals, captions, captionSizes };
   }
   return createServer(async (req, res) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -124,7 +166,7 @@ export async function demoServer(catalog, id, previous, captionId) {
     try {
       const { pathname: url, searchParams } = new URL(req.url, 'http://localhost');
       if (url === '/model') {
-        const manifest = manifests.get(searchParams.get('variant') ?? variant);
+        const manifest = describe(searchParams);
         if (!manifest) return res.writeHead(404).end();
         return res
           .writeHead(200, { 'Content-Type': 'application/json' })

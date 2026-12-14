@@ -106,8 +106,15 @@
       <p id="issue" role="alert" hidden></p>
       <div class="lower">
         <section>
-          <div class="heading">
+          <div class="heading transcript">
             <h2>Transcript</h2>
+            <select
+              id="captions"
+              aria-label="Caption model"
+              title="Choose captions before a call"
+              disabled
+              hidden
+            ></select>
             <button type="button" id="clear" hidden>Clear</button>
           </div>
           <div id="feed" role="log" aria-live="polite"></div>

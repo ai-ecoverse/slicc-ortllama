@@ -25,6 +25,7 @@ function turns(preset) {
         recent.push(frame);
         if (recent.length > 25) recent.shift();
       }
+      return voiced === 2;
     },
     bias() {
       const [min, max] = preset.bias_window;
@@ -86,8 +87,25 @@ function mailbox(emit) {
   return { pending, send, result, dispatch };
 }
 
+async function prepare(graphs, config, vocab, definitions, instructions, progress) {
+  if (new Set(definitions.map((fn) => fn.name)).size !== definitions.length)
+    throw new Error('Duplicate tool name');
+  await graphs.prime();
+  const ids = prompt(config, vocab, definitions, instructions);
+  for (const [i, id] of ids.entries()) {
+    await graphs.step(id, { skip: true });
+    if (i % 8 === 0) progress((i + 1) / ids.length);
+  }
+}
+
 export async function startCall(graphs, features, config, vocab, options = {}) {
-  const { tools = [], instructions, emit = () => {}, progress = () => {} } = options;
+  const {
+    tools = [],
+    instructions,
+    emit = () => {},
+    progress = () => {},
+    requireInput = false,
+  } = options;
   const { pad, header, end, tool } = config;
   const turn = turns(config.preset);
   const decode = vocab.decoder();
@@ -100,19 +118,22 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
   let closed = false;
   let busy = false;
   let resultWait = Infinity;
-  let decide = true;
+  let request = requireInput ? null : 'user';
+  let utterance;
 
   async function insert(ids) {
     for (const id of ids) await graphs.step(id, { skip: true });
   }
 
-  async function route() {
-    decide = false;
+  async function route(fromVoice) {
     const path = await graphs.choose(tool, routes);
     if (path === routes.at(-1)) return false;
+    const name = tools[routes.indexOf(path)].name;
+    if (fromVoice && options.allowVoiceTool && !(await options.allowVoiceTool(name, utterance)))
+      return false;
     await insert([tool, ...path]);
     previous = end;
-    dispatch({ name: tools[routes.indexOf(path)].name, arguments: {} });
+    dispatch({ name, arguments: {} });
     return true;
   }
 
@@ -127,6 +148,8 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
 
   async function accept(token) {
     if (token === header[0]) {
+      const source = request;
+      request = null;
       resultWait = Infinity;
       finish(false);
       turn.answered();
@@ -135,7 +158,8 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
         bias: -Infinity,
         allowTools: allowTools && !routes,
       });
-      if (routes && decide && (await route())) return;
+      if (routes && (source === 'user' || source === 'voice') && (await route(source === 'voice')))
+        return;
       token = first.token;
       if (token !== tool && token !== end) {
         speaking = true;
@@ -144,6 +168,7 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
     }
     previous = token;
     if (token === tool) {
+      request = null;
       finish(false);
       const { call, raw } = await decodeCall(graphs, config, vocab, tools, choices);
       previous = end;
@@ -159,15 +184,30 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
     if (pending.length && previous !== end && !speaking && !replay) {
       const { role, text } = pending.shift();
       await insert(message(config, vocab, role, text));
-      decide = role === 'user';
+      request = role;
       resultWait = role === 'user' ? 0 : 16;
     }
   }
 
-  async function slot(frame, level) {
+  function respond(token, level) {
+    if (requireInput && !speaking && !request) {
+      previous = pad;
+      return;
+    }
+    if (requireInput && speaking && token === header[0]) return accept(end);
+    if (level >= 0.01) resultWait = Infinity;
+    const force = !speaking && token === pad && (turn.due() || resultWait <= 0);
+    resultWait--;
+    return accept(force ? header[0] : token);
+  }
+
+  async function slot(frame, level, inputId) {
     await readPending();
-    turn.observe(level, frame, speaking);
-    if (level >= 0.02) decide = true;
+    const onset = turn.observe(level, frame, speaking);
+    if (requireInput ? onset && !speaking : level >= 0.02) {
+      request = 'voice';
+      utterance = inputId;
+    }
     const { token, probability } = await graphs.step(previous, {
       frame,
       allowTools: allowTools && !routes,
@@ -182,12 +222,9 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
     } else if (speaking && turn.interrupt(probability)) {
       previous = pad;
       finish(true);
-    } else {
-      if (level >= 0.01) resultWait = Infinity;
-      const force = !speaking && token === pad && (turn.due() || resultWait <= 0);
-      resultWait--;
-      await accept(force ? header[0] : token);
-    }
+      request = 'voice';
+      utterance = inputId;
+    } else await respond(token, level);
     return probability;
   }
 
@@ -198,14 +235,7 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
   }
 
   try {
-    await graphs.prime();
-    if (new Set(definitions.map((fn) => fn.name)).size !== definitions.length)
-      throw new Error('Duplicate tool name');
-    const ids = prompt(config, vocab, definitions, instructions);
-    for (const [i, id] of ids.entries()) {
-      await graphs.step(id, { skip: true });
-      if (i % 8 === 0) progress((i + 1) / ids.length);
-    }
+    await prepare(graphs, config, vocab, definitions, instructions, progress);
   } catch (error) {
     close();
     throw error;
@@ -222,14 +252,14 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
       replay = null;
       return true;
     },
-    async push(pcm) {
+    async push(pcm, inputId) {
       if (closed || busy) throw new Error('Call is closed or busy');
       if (pcm.length !== SAMPLES) throw new RangeError('Expected 2560 mono samples at 16 kHz');
       busy = true;
       try {
         const encoded = await graphs.encode(features(pcm));
-        const first = await slot(encoded.subarray(0, 1024), rms(pcm.subarray(0, 1280)));
-        const second = await slot(encoded.subarray(1024), rms(pcm.subarray(1280)));
+        const first = await slot(encoded.subarray(0, 1024), rms(pcm.subarray(0, 1280)), inputId);
+        const second = await slot(encoded.subarray(1024), rms(pcm.subarray(1280)), inputId);
         if (graphs.position >= CONTEXT) {
           finish(false);
           close();

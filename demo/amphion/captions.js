@@ -1,6 +1,7 @@
 const samples = 2560;
 
-export function captions(worker, manifest, line, unavailable) {
+export function captions(worker, manifest, line, unavailable, onFinal = () => {}) {
+  let utterance = 0;
   let blocks = [];
   let row;
   let voiced = 0;
@@ -44,7 +45,7 @@ export function captions(worker, manifest, line, unavailable) {
     if (row) {
       if (row.data === 'Listening…') row.data = 'Transcribing…';
       if (queue.length >= 4) queue.shift().row.data = 'Caption unavailable';
-      queue.push({ row, blocks, final: true });
+      queue.push({ row, blocks, final: true, utterance });
       row = null;
       dispatch();
     }
@@ -57,8 +58,10 @@ export function captions(worker, manifest, line, unavailable) {
     if (data.type === 'error') return fail();
     if (data.type === 'ready') ready = true;
     if (data.type === 'caption' && active) {
-      if (active.final) active.row.data = data.text || 'Speech unclear';
-      else if (data.text) active.row.data = data.text + ' …';
+      if (active.final) {
+        active.row.data = data.text || 'Speech unclear';
+        onFinal(active.utterance, data.text ?? '');
+      } else if (data.text) active.row.data = data.text + ' …';
       active = null;
     }
     dispatch();
@@ -70,6 +73,7 @@ export function captions(worker, manifest, line, unavailable) {
       if (closed) return;
       blocks.push(pcm.slice());
       if (level >= 0.008) {
+        if (!voiced) utterance++;
         voiced++;
         pause = 0;
       } else pause++;
@@ -77,7 +81,7 @@ export function captions(worker, manifest, line, unavailable) {
         if (pause >= 2) voiced = 0;
         if (voiced < 2) {
           if (blocks.length > 4) blocks.shift();
-          return;
+          return voiced ? utterance : undefined;
         }
         row = line();
       }
@@ -86,6 +90,7 @@ export function captions(worker, manifest, line, unavailable) {
         queue.push({ row, blocks: blocks.slice(), final: false });
         dispatch();
       }
+      return utterance;
     },
     flush,
     clear() {

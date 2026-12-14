@@ -1,7 +1,7 @@
 import { captions } from './captions.js';
-import { echoFilter } from './echo.js';
+import { echoFilter, inputQueue } from './echo.js';
 import { scope } from './scope.js';
-import { execute } from './tools.js';
+import { execute, requestsRoll } from './tools.js';
 
 const el = (name) => document.getElementById(name);
 const start = el('start');
@@ -16,6 +16,12 @@ const meter = scope(document.querySelector('canvas'));
 const panel = document.querySelector('.console');
 const bar = el('progress');
 const size = el('size');
+const captionModel = el('captions');
+const captionModes = {
+  whisper: { engine: 'whisper', label: 'Whisper' },
+  cohere: { engine: 'cohere', label: 'Cohere · Auto' },
+  'cohere-en': { engine: 'cohere', label: 'Cohere · English', language: 'en' },
+};
 let session;
 let quiet = false;
 
@@ -52,12 +58,13 @@ function toggle(button, on, device) {
 }
 
 function stopAudio(s) {
+  s.queue.resume();
   s.epoch++;
   if (s.voice) {
     s.voice.postMessage({ type: 'cancel' });
     s.rendering = 0;
     s.buffers.length = 0;
-    s.arrival = 0;
+    s.arrival = s.interval = 0;
   }
   s.phrase = '';
   for (const source of s.sources) source.stop();
@@ -73,6 +80,7 @@ function finish(s, label = 'Call ended') {
   s.capture?.disconnect();
   s.worker?.terminate();
   s.voice?.terminate();
+  s.vocoder?.terminate();
   s.captions?.end();
   s.context?.close();
   clearInterval(s.timer);
@@ -80,6 +88,7 @@ function finish(s, label = 'Call ended') {
   meter.active(false);
   mute.disabled = true;
   size.disabled = size.options.length < 2;
+  captionModel.disabled = captionModel.options.length < 2;
   toggle(mute, false, 'microphone');
   start.querySelector('span').textContent = 'Start call';
   for (const sample of samples) sample.disabled = false;
@@ -113,15 +122,20 @@ function playback(s, event) {
   if (event.epoch !== s.epoch || quiet || s.interrupted) return;
   if (event.type === 'pcm') {
     const now = performance.now();
-    if (s.arrival) s.interval = 0.7 * s.interval + 0.3 * (now - s.arrival);
+    if (s.arrival) {
+      const gap = now - s.arrival;
+      s.interval = s.interval ? 0.7 * s.interval + 0.3 * gap : gap;
+    }
     s.arrival = now;
     const buffer = s.context.createBuffer(1, event.pcm.length, event.rate);
     buffer.copyToChannel(event.pcm, 0);
     s.buffers.push(buffer);
     s.duration += buffer.duration;
-    const lead = Math.min(12, 2 + Math.ceil(Math.max(0, s.interval / 160 - 1) * 16));
+    const ratio = s.interval / (buffer.duration * 1000);
+    const lead = Math.min(8, 2 + Math.ceil(Math.max(0, ratio - 1) * 10));
     if (s.next <= s.context.currentTime && s.buffers.length < lead) return;
   } else {
+    s.queue.resume();
     s.rendering = 0;
     const seconds = (performance.now() - s.voiceStart) / 1000;
     s.stats = `${s.duration.toFixed(1)} s of speech in ${seconds.toFixed(1)} s`;
@@ -166,9 +180,9 @@ function rms(pcm) {
 
 function drain(s) {
   if (s.busy || !s.queue.length) return;
-  const { pcm } = s.queue.shift();
+  const { pcm, utterance } = s.queue.shift();
   s.busy = true;
-  s.worker.postMessage({ type: 'audio', pcm }, [pcm.buffer]);
+  s.worker.postMessage({ type: 'audio', pcm, utterance }, [pcm.buffer]);
 }
 
 function audio(s, { pcm, playback }) {
@@ -176,7 +190,7 @@ function audio(s, { pcm, playback }) {
   if (s.muted) pcm.fill(0);
   s.filter(pcm, playback);
   const level = rms(pcm);
-  if (!s.muted) s.captions?.push(pcm, level);
+  const utterance = s.muted ? undefined : s.captions?.push(pcm, level);
   meter.signal(0, level * 10);
   meter.signal(1, rms(playback) * 10);
   s.voiced = playing(s) && level > 0.02 ? s.voiced + 1 : 0;
@@ -184,11 +198,7 @@ function audio(s, { pcm, playback }) {
     s.interrupted = true;
     stopAudio(s);
   }
-  if (s.queue.length >= 18) {
-    const silence = s.queue.findIndex((item) => item.level < 0.005);
-    s.queue.splice(Math.max(0, silence), 1);
-  }
-  s.queue.push({ pcm, level });
+  s.queue.push(pcm, level, utterance);
   drain(s);
 }
 
@@ -294,7 +304,10 @@ function receive(s, event) {
     case 'end':
       s.reply = null;
       if (!s.voice) speak(s);
-      else if (s.rendering) s.voice.postMessage({ type: 'end', epoch: s.epoch });
+      else if (s.rendering) {
+        if (!s.voiced) s.queue.playbackTail();
+        s.voice.postMessage({ type: 'end', epoch: s.epoch });
+      }
       s.done = performance.now();
       break;
     case 'interrupt':
@@ -304,6 +317,7 @@ function receive(s, event) {
       status('Listening');
       break;
     case 'tool_call': {
+      s.queue.resume();
       const text = execute(event.name);
       log('Tool result', `${event.name}() → ${text}`, 'tool');
       s.worker.postMessage({ type: 'result', id: event.id, text });
@@ -323,9 +337,10 @@ function receive(s, event) {
 }
 
 async function getManifest(variant) {
-  const response = await fetch(
-    variant ? '/model?variant=' + encodeURIComponent(variant) : '/model'
-  );
+  const query = new URLSearchParams();
+  if (variant) query.set('variant', variant);
+  if (captionModel.value) query.set('captions', captionModes[captionModel.value].engine);
+  const response = await fetch(query.size ? '/model?' + query : '/model');
   if (!response.ok) throw new Error('Model unavailable. Reload to see the cached models.');
   return response.json();
 }
@@ -333,15 +348,19 @@ async function getManifest(variant) {
 function startCaptions(s, manifest) {
   const unavailable = () => {
     if (session === s)
-      report('Microphone captions unavailable. You can still talk and read replies.');
+      report('Captions unavailable. You can still talk. Use the Roll the dice button for rolls.');
   };
   if (!manifest) return unavailable();
   try {
     s.captions = captions(
       new Worker('./worker.js', { type: 'module' }),
-      manifest,
+      { ...manifest, language: captionModes[captionModel.value]?.language },
       () => log('You', 'Listening…', 'user'),
-      unavailable
+      unavailable,
+      (utterance, text) => {
+        if (session === s)
+          s.worker.postMessage({ type: 'rollIntent', utterance, allowed: requestsRoll(text) });
+      }
     );
   } catch {
     unavailable();
@@ -351,11 +370,10 @@ function startCaptions(s, manifest) {
 async function begin(sample) {
   const s = {
     sample,
-    queue: [],
+    queue: inputQueue(),
     phrase: '',
     sources: new Set(),
     buffers: [],
-    interval: 100,
     filter: echoFilter(),
     voiced: 0,
     rendering: 0,
@@ -365,6 +383,7 @@ async function begin(sample) {
   };
   session = s;
   size.disabled = true;
+  captionModel.disabled = true;
   panel.classList.add('active');
   start.querySelector('span').textContent = 'Cancel';
   elapsed.textContent = '00:00';
@@ -378,7 +397,7 @@ async function begin(sample) {
     const manifest = await getManifest(size.value);
     if (s !== session) return;
     const loading = new Map();
-    function launch(type) {
+    function launch(type, port) {
       const worker = new Worker('./worker.js', { type: 'module' });
       loading.set(worker, 0);
       worker.onerror = (e) => fail(s, new Error(e.message || 'The model worker stopped.'));
@@ -394,10 +413,14 @@ async function begin(sample) {
           status('Loading AmphionLive and Dots Talker · ' + Math.round(100 * value) + '%', value);
         } else receive(s, data);
       };
-      worker.postMessage({ type, manifest });
+      worker.postMessage({ type, manifest, port }, port ? [port] : []);
       return worker;
     }
-    if (manifest.talker) s.voice = launch('loadVoice');
+    if (manifest.talker) {
+      const { port1, port2 } = new MessageChannel();
+      s.voice = launch('loadVoice', port1);
+      s.vocoder = launch('loadVocoder', port2);
+    }
     s.worker = launch('start');
     if (!sample) startCaptions(s, manifest.captions);
   } catch (error) {
@@ -407,6 +430,7 @@ async function begin(sample) {
 
 start.onclick = () => (session ? finish(session) : begin());
 function sendRequest(s, sample) {
+  s.queue.resume();
   const text =
     sample === 'time' ? 'Please use the get_time tool.' : 'Please use the roll_dice tool.';
   log('You · text', text, 'user');
@@ -418,7 +442,7 @@ for (const button of samples)
 mute.onclick = () => {
   session.muted = !session.muted;
   session.stream.getAudioTracks()[0].enabled = !session.muted;
-  session.queue.length = 0;
+  session.queue.clear();
   if (session.muted) session.captions?.flush();
   toggle(mute, session.muted, 'microphone');
 };
@@ -439,22 +463,40 @@ window.addEventListener('pagehide', () => {
   if (session) finish(session);
 });
 getManifest()
-  .then(({ variants, variant, talker }) => {
+  .then(({ variants, variant, talker, captions, captionSizes = {} }) => {
     for (const name of Object.keys(variants)) {
       const option = document.createElement('option');
       option.value = option.textContent = name;
       size.append(option);
     }
-    const requested = new URLSearchParams(window.location.search).get('model');
+    const params = new URLSearchParams(window.location.search);
+    const requested = params.get('model');
     size.value = Object.hasOwn(variants, requested) ? requested : variant;
     size.disabled = Boolean(session) || size.options.length < 2;
-    function showWeight() {
-      el('weight').textContent = `${(variants[size.value] / 1e9).toFixed(2)} GB on first use`;
+    for (const [mode, { engine, label }] of Object.entries(captionModes)) {
+      if (!Object.hasOwn(captionSizes, engine)) continue;
+      const option = document.createElement('option');
+      option.value = mode;
+      option.textContent = label;
+      captionModel.append(option);
     }
-    size.onchange = () => {
+    const choice = params.get('captions');
+    captionModel.value = Object.hasOwn(captionSizes, captionModes[choice]?.engine)
+      ? choice
+      : (captions?.engine ?? '');
+    captionModel.hidden = !captionModel.options.length;
+    captionModel.disabled = Boolean(session) || captionModel.options.length < 2;
+    function showWeight() {
+      const selected = captionModes[captionModel.value]?.engine;
+      const delta = (captionSizes[selected] ?? 0) - (captionSizes[captions?.engine] ?? 0);
+      el('weight').textContent =
+        `${((variants[size.value] + delta) / 1e9).toFixed(2)} GB on first use`;
+    }
+    size.onchange = captionModel.onchange = () => {
       showWeight();
       const url = new URL(window.location.href);
       url.searchParams.set('model', size.value);
+      if (captionModel.value) url.searchParams.set('captions', captionModel.value);
       window.history.replaceState(null, '', url);
     };
     showWeight();

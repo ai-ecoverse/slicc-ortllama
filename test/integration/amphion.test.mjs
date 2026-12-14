@@ -6,17 +6,18 @@ import { runInNewContext } from 'node:vm';
 import { Tokenizer } from '@huggingface/tokenizers';
 import voice from 'espeak-ng';
 import { captions } from '../../demo/amphion/captions.js';
-import { echoFilter } from '../../demo/amphion/echo.js';
+import { echoFilter, inputQueue } from '../../demo/amphion/echo.js';
 import { demoServer } from '../../demo/amphion/server.mjs';
-import { instructions, tools } from '../../demo/amphion/tools.js';
+import { instructions, requestsRoll, rollGuard, tools } from '../../demo/amphion/tools.js';
 import { transcriber } from '../../demo/amphion/transcribe.js';
+import { startCall } from '../../src/amphion/call.js';
 import { talkerFiles } from '../../src/amphion/talker.js';
 import { toMono16k } from '../../src/audio/pcm.js';
 import { createRuntime, openCatalog } from '../../src/index.js';
 import { loadBackend } from '../../src/ort/node.js';
 import { loadBackend as webBackend } from '../../src/ort/web.js';
-import { speech } from '../../src/realtime/speech.js';
-import { hubCache, REPO, SHA } from './hub.mjs';
+import { forwardPatches, speech } from '../../src/realtime/speech.js';
+import { addGraph, hubCache, REPO, SHA, weights } from './hub.mjs';
 
 const names = ['layers-0', 'fusion', 'yield', 'readout'];
 const manifest = JSON.stringify({
@@ -63,18 +64,40 @@ test('AmphionLive lists complete Thinkers and serves each with shared audio and 
     'onnx/decoder_model_merged_quantized.onnx': 'decoder',
   });
   t.after(() => rm(asr.cache, { recursive: true, force: true }));
+  const nano = await hubCache(1, {
+    'config.json': JSON.stringify({ model_type: 'cohere_asr_v2' }),
+    'generation_config.json': '{}',
+    'preprocessor_config.json': '{}',
+    'processor_config.json': '{}',
+    'tokenizer.json': '{}',
+    'tokenizer_config.json': '{}',
+    'alignment_tokenizer/tokenizer.json': '{}',
+    'alignment_tokenizer/tokenizer_config.json': '{}',
+    'hidden.json': '{}',
+    'onnx/encoder_model_q4f16.onnx': addGraph('encoder_model_q4f16.onnx_data'),
+    'onnx/encoder_model_q4f16.onnx_data': weights,
+    'onnx/decoder_model_merged_q4f16.onnx': addGraph('decoder_model_merged_q4f16.onnx_data'),
+    'onnx/decoder_model_merged_q4f16.onnx_data': weights,
+    'onnx/encoder_model_q4.onnx': 'other',
+  });
+  t.after(() => rm(nano.cache, { recursive: true, force: true }));
   const catalog = await openCatalog({ cache, home: cache, modelPath: [] });
   const whisper = await openCatalog({ cache: asr.cache, home: asr.cache, modelPath: [] });
+  const cohere = await openCatalog({ cache: nano.cache, home: nano.cache, modelPath: [] });
   const [entry] = await catalog.list();
   assert.equal(entry.capability, 'duplex');
   assert.equal(entry.defaultVariant, '0.6B');
   await assert.rejects(catalog.resolve(REPO + ':1.7B'), /1.7B\/tokens.json/);
-  const server = await demoServer(
-    { resolve: (name) => (name === 'asr' ? whisper.resolve(REPO) : catalog.resolve(name)) },
-    REPO,
-    null,
-    'asr'
-  );
+  const models = {
+    resolve(name) {
+      if (name === 'asr') return whisper.resolve(REPO);
+      if (name === 'nano') return cohere.resolve(REPO);
+      return catalog.resolve(name);
+    },
+  };
+  await assert.rejects(demoServer(models, REPO, null, REPO), /Expected cached/);
+  await assert.rejects(demoServer(models, REPO, null, 'asr,asr'), /Duplicate caption/);
+  const server = await demoServer(models, REPO, null, 'asr,nano');
   t.after(() => server.close());
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -91,6 +114,9 @@ test('AmphionLive lists complete Thinkers and serves each with shared audio and 
     'src/amphion/talker.js',
     'captions.js',
     'transcribe.js',
+    'src/cohere/align.js',
+    'src/cohere/model.js',
+    'src/parakeet/model.js',
     'src/whisper/model.js',
     'src/whisper/languages.js',
     'src/whisper/tokenizer.js',
@@ -100,6 +126,23 @@ test('AmphionLive lists complete Thinkers and serves each with shared audio and 
   assert.deepEqual(Object.keys(variants), ['0.6B', '4B']);
   assert.equal(captions.sizes['onnx/encoder_model_quantized.onnx'], 7);
   assert.equal(captions.sizes['hidden.json'], undefined);
+  assert.equal(captions.engine, 'whisper');
+  const other = await (await fetch(base + '/model?variant=4B&captions=cohere')).json();
+  assert.equal(other.captions.engine, 'cohere');
+  assert.equal(other.captions.variant, 'q4f16');
+  assert.equal(other.captions.sizes['hidden.json'], undefined);
+  assert.equal(other.captions.sizes['onnx/encoder_model_q4.onnx'], undefined);
+  assert.equal(other.captions.sizes['alignment_tokenizer/tokenizer.json'], 2);
+  assert.equal(
+    other.variants['4B'],
+    variants['4B'] - other.captionSizes.whisper + other.captionSizes.cohere
+  );
+  assert.equal((await fetch(base + '/model?captions=constructor')).status, 404);
+  for (const graph of ['encoder_model', 'decoder_model_merged']) {
+    const name = 'onnx/' + graph + '_q4f16.onnx_data';
+    const response = await fetch(`${base}/model/${SHA}/${name}/0`);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), weights);
+  }
   assert.equal(sizes['4B/bundle.json'], undefined);
   const big = await (await fetch(base + '/model?variant=4B')).json();
   assert.equal(big.variant, '4B');
@@ -126,6 +169,7 @@ test('AmphionLive lists complete Thinkers and serves each with shared audio and 
 test('AmphionLive captions keep user turns in order across late results and hangup', () => {
   const messages = [];
   const lines = [];
+  const finals = [];
   const worker = {
     postMessage: (data) => messages.push(data),
     terminate() {
@@ -140,7 +184,8 @@ test('AmphionLive captions keep user turns in order across late results and hang
       lines.push(row);
       return row;
     },
-    assert.fail
+    assert.fail,
+    (id, text) => finals.push([id, text])
   );
   const push = (n, level) => {
     for (let i = 0; i < n; i++) {
@@ -164,11 +209,16 @@ test('AmphionLive captions keep user turns in order across late results and hang
   assert.equal(messages.length, 2);
   const text = (value) => worker.onmessage({ data: { type: 'caption', text: value } });
   text('What');
+  assert.deepEqual(finals, []);
   assert.equal(lines[0].data, 'What …');
   assert.equal(messages[2].pcm.at(-1), 0);
   text('What time is it?');
   assert.ok(messages[3].pcm.at(-1) > 0.09);
   text('Thanks.');
+  assert.deepEqual(finals, [
+    [2, 'What time is it?'],
+    [3, 'Thanks.'],
+  ]);
   assert.deepEqual(
     lines.map((row) => row.data),
     ['What time is it?', 'The answer', 'Thanks.']
@@ -176,17 +226,68 @@ test('AmphionLive captions keep user turns in order across late results and hang
   assert.ok(worker.stopped);
 });
 
-test('AmphionLive transcribes a spoken prompt with the browser Whisper runtime', async (t) => {
-  const id = process.env.AMPHION_CAPTIONS ?? 'onnx-community/whisper-base:q8';
-  const asr = await catalog.resolve(id).catch(() => null);
-  if (!asr) return t.skip(id + ' is not cached');
-  const { ort } = await webBackend({ gpu: null });
-  const model = await transcriber(ort, asr.files);
-  t.after(() => model.release());
-  const audio = toMono16k(await readFile(new URL('./fixtures/fox.wav', import.meta.url)));
-  const { text } = await model.transcribe(audio, { timestamps: false });
-  assert.match(text, /quick brown fox jumps over the lazy dog/i);
+test('AmphionLive only confirms a voice roll once for the matching request', async () => {
+  for (const text of [
+    'Try again.',
+    'What is my lucky number today?',
+    'Roll the dice.',
+    'Please reroll.',
+  ])
+    assert.ok(requestsRoll(text));
+  for (const text of [
+    'How can it change so quickly?',
+    'How does the roll work?',
+    'What is a roll?',
+    'What is a random number?',
+    'Why did you roll?',
+    'Explain the numbers to me.',
+    'Stop rolling.',
+    'Do not roll again.',
+    'Okay.',
+    'What was the last roll?',
+    '',
+  ])
+    assert.ok(!requestsRoll(text));
+  const guard = rollGuard(25);
+  const early = guard.allow('roll_dice', 1);
+  guard.confirm(2, false);
+  guard.confirm(1, true);
+  assert.ok(await early);
+  assert.ok(!(await guard.allow('roll_dice', 2)));
+  assert.ok(!(await guard.allow('roll_dice', 1)));
+  assert.ok(!(await guard.allow('roll_dice')));
+  assert.ok(await guard.allow('get_time'));
+  assert.ok(!(await guard.allow('roll_dice', 3)));
+  guard.confirm(3, true);
+  assert.ok(!(await guard.allow('roll_dice', 3)));
 });
+
+const captionIds =
+  process.env.AMPHION_CAPTIONS ??
+  'onnx-community/whisper-base:q8,onnx-community/cohere-transcribe-2.0-nano-ONNX:q4f16';
+for (const id of captionIds
+  .split(',')
+  .map((name) => name.trim())
+  .filter(Boolean))
+  test('AmphionLive transcribes a spoken prompt with browser captions on ' + id, async (t) => {
+    const asr = await catalog.resolve(id).catch(() => null);
+    if (!asr) return t.skip(id + ' is not cached');
+    const { ort } = await webBackend({ gpu: null });
+    const engine = asr.engine.name === 'cohere-transcribe' ? 'cohere' : 'whisper';
+    const model = await transcriber(ort, asr.files, { engine, variant: asr.variant, Tokenizer });
+    t.after(() => model.release());
+    const audio = toMono16k(await readFile(new URL('./fixtures/fox.wav', import.meta.url)));
+    const { text } = await model.transcribe(audio, { timestamps: false });
+    assert.match(text, /quick brown fox jumps over the lazy dog/i);
+    if (engine === 'cohere') {
+      const request = await model.transcribe(await say('Try again.'), {
+        language: 'en',
+        timestamps: false,
+      });
+      assert.equal(request.language, 'english');
+      assert.ok(requestsRoll(request.text), request.text);
+    }
+  });
 
 test('AmphionLive keeps captions isolated during clearing and worker failure', () => {
   const rows = [];
@@ -305,6 +406,74 @@ test('Dots Talker discards in-flight speech on interruption and starts the next 
   ]);
 });
 
+test('Dots Talker can prepare the next patch while decoding and discard both on interruption', {
+  timeout: 5000,
+}, async (t) => {
+  const { port1, port2 } = new MessageChannel();
+  t.after(() => {
+    port1.close();
+    port2.close();
+  });
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  const packets = [];
+  const output = [];
+  const encode = forwardPatches(
+    {
+      turn: () => ({
+        async *append(delta) {
+          if (delta) yield Float32Array.of(Number(delta));
+        },
+        close() {},
+      }),
+    },
+    port1
+  );
+  const decode = speech(
+    {
+      sampleRate: 48000,
+      turn: () => ({
+        async *append(patch, final) {
+          if (final) return;
+          if (patch[0] === 1) {
+            started.resolve();
+            await resume.promise;
+          }
+          yield patch;
+        },
+        close() {},
+      }),
+    },
+    (event) => {
+      output.push(event);
+      if (event.type === 'complete') finished.resolve();
+    }
+  );
+  port2.onmessage = ({ data }) => {
+    if (data.type === 'patch') packets.push(data.delta[0]);
+    decode(data).catch(finished.reject);
+    if (data.type === 'cancel') cancelled.resolve();
+  };
+  await encode({ type: 'begin', epoch: 1 });
+  await encode({ type: 'text', delta: '1', epoch: 1 });
+  await started.promise;
+  await encode({ type: 'text', delta: '2', epoch: 1 });
+  await encode({ type: 'cancel' });
+  await cancelled.promise;
+  assert.deepEqual(packets, [1, 2]);
+  resume.resolve();
+  await encode({ type: 'begin', epoch: 2 });
+  await encode({ type: 'text', delta: '3', epoch: 2 });
+  await encode({ type: 'end', epoch: 2 });
+  await finished.promise;
+  assert.deepEqual(output, [
+    { type: 'pcm', epoch: 2, rate: 48000, pcm: Float32Array.of(3) },
+    { type: 'complete', epoch: 2 },
+  ]);
+});
+
 test('AmphionLive streams neural speech from the cached Dots Talker', {
   skip: skip || (model && !model.info.talker && 'Dots Talker is not cached'),
 }, async (t) => {
@@ -379,13 +548,49 @@ function room(playback, i) {
   );
 }
 
-test('AmphionLive removes speaker reflections across blocks while passing overlapping speech', async () => {
-  const speaker = new Float32Array(2560 * 24);
-  speaker.set(await say("You're welcome. Can I help with anything else?"));
-  const user = new Float32Array(speaker.length);
-  user.set(await say('Stop. Please tell me the current time.'), 3200);
+test('AmphionLive only coalesces quiet pairs after text ends and preserves the lead-in to speech', () => {
+  const queue = inputQueue();
+  const silence = new Float32Array(2560);
+  const onset = silence.slice();
+  onset[2559] = -0.02;
+  const voice = silence.slice().fill(0.04);
+  queue.push(silence, 0);
+  queue.push(silence, 0);
+  assert.equal(queue.length, 2);
+  queue.clear();
+  queue.playbackTail();
+  queue.push(silence, 0);
+  queue.push(silence, 0);
+  assert.equal(queue.length, 1);
+  queue.shift();
+  queue.push(silence, 0);
+  assert.equal(queue.length, 0);
+  queue.push(onset, 0.0004);
+  queue.push(voice, 0.04);
+  assert.equal(queue.shift().pcm, silence);
+  assert.equal(queue.shift().pcm, onset);
+  assert.equal(queue.shift().pcm, voice);
+  queue.push(silence, 0);
+  assert.equal(queue.length, 1);
+  queue.playbackTail();
+  queue.push(silence, 0);
+  queue.resume();
+  assert.equal(queue.length, 2);
+  queue.playbackTail();
+  queue.push(silence, 0);
+  queue.clear();
+  queue.resume();
+  assert.equal(queue.length, 0);
+  queue.push(voice, 0.04);
+  queue.push(silence, 0);
+  for (let i = 0; i < 17; i++) queue.push(voice, 0.04);
+  assert.equal(queue.length, 18);
+  assert.equal(queue.shift().pcm, voice);
+  assert.equal(queue.shift().pcm, voice);
+});
+
+function checkEcho(speaker, user, echo, limit) {
   const energy = (pcm) => pcm.reduce((sum, x) => sum + x * x, 0);
-  const echo = speaker.map((_, i) => room(speaker, i));
   const mixed = echo.map((x, i) => x + user[i]);
   const filter = echoFilter();
   const overlap = echoFilter();
@@ -395,12 +600,113 @@ test('AmphionLive removes speaker reflections across blocks while passing overla
     filter(echo.subarray(i, i + 2560), ref);
     overlap(mixed.subarray(i, i + 2560), ref);
   }
-  assert.ok(energy(echo) < before * 0.01);
+  assert.ok(energy(echo) < before * limit);
   assert.ok(energy(mixed.map((x, i) => x - user[i])) < energy(user) * 0.15);
   const input = user.slice(5120, 7680);
   const copy = input.slice();
   filter(input, new Float32Array(2560));
   assert.deepEqual(input, copy);
+}
+
+test('AmphionLive removes speaker reflections across blocks while passing overlapping speech', async () => {
+  const speaker = new Float32Array(2560 * 24);
+  speaker.set(await say("You're welcome. Can I help with anything else?"));
+  const user = new Float32Array(speaker.length);
+  user.set(await say('Stop. Please tell me the current time.'), 3200);
+  const echo = speaker.map((_, i) => room(speaker, i));
+  checkEcho(speaker, user, echo, 0.01);
+});
+
+test('AmphionLive removes echoes arriving before and after the strongest reflection', async () => {
+  const speaker = new Float32Array(2560 * 50);
+  speaker.set(
+    await say(
+      "Strawberries are sweet and juicy, with a slightly tangy flavor. They're best enjoyed fresh or in desserts."
+    )
+  );
+  const user = new Float32Array(speaker.length);
+  user.set(await say('Stop. Please tell me the current time.'), 16000);
+  const echo = speaker.map(
+    (_, i) =>
+      0.15 * (speaker[i - 1470] ?? 0) -
+      0.125 * (speaker[i - 1520] ?? 0) +
+      0.18 * (speaker[i - 1573] ?? 0) +
+      0.11 * (speaker[i - 1690] ?? 0) -
+      0.1 * (speaker[i - 1781] ?? 0) +
+      0.08 * (speaker[i - 1726] ?? 0) +
+      0.0004 * Math.sin(i)
+  );
+  checkEcho(speaker, user, echo, 0.03);
+});
+
+test('AmphionLive requires fresh input for each reply and waits for a delayed die roll', async (t) => {
+  const events = [];
+  const checks = [];
+  let routes = 0;
+  const graphs = {
+    prime() {},
+    close() {},
+    encode: () => new Float32Array(2048),
+    step: (_, { frame }) => ({ token: frame ? 1 : 65, probability: 0 }),
+    choose: (_, paths) => {
+      routes++;
+      return paths[1];
+    },
+  };
+  const config = {
+    header: [1, 2],
+    end: 3,
+    tool: 4,
+    pad: 5,
+    prompt: [],
+    preset: {
+      bias_window: [10, 38],
+      start_pad_bias: -1.5,
+      yield_window: 3,
+      yield_threshold: 0.005,
+      min_user_speech_frames: 3,
+    },
+  };
+  const vocab = { encode: () => [9], decoder: () => (id) => (id === 65 ? 'Six' : ''), close: 8 };
+  const call = await startCall(graphs, () => [], config, vocab, {
+    emit: (event) => events.push(event),
+    tools,
+    routeTools: true,
+    requireInput: true,
+    allowVoiceTool(name, id) {
+      checks.push([name, id]);
+      return false;
+    },
+  });
+  t.after(() => call.close());
+  const silence = new Float32Array(2560);
+  const voice = silence.slice().fill(0.04);
+  await call.push(silence);
+  assert.deepEqual(events, []);
+  call.send('Roll a die.');
+  await call.push(silence);
+  for (let i = 0; i < 12; i++) await call.push(silence);
+  assert.deepEqual(events, [{ type: 'tool_call', id: 1, name: 'roll_dice', arguments: {} }]);
+  assert.equal(call.result(1, '6'), true);
+  await call.push(silence);
+  const impulse = silence.slice();
+  impulse.set(voice.subarray(0, 1280));
+  await call.push(impulse);
+  for (let i = 0; i < 12; i++) await call.push(silence);
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ['tool_call', 'start', 'text', 'end']
+  );
+  assert.equal(routes, 1);
+  assert.deepEqual(checks, []);
+  await call.push(voice, 9);
+  await call.push(silence);
+  assert.equal(routes, 2);
+  assert.deepEqual(checks, [['roll_dice', 9]]);
+  assert.deepEqual(
+    events.slice(4).map((e) => e.type),
+    ['start', 'text', 'end']
+  );
 });
 
 test('AmphionLive does not answer its own delayed voice', { skip }, async (t) => {
@@ -412,6 +718,7 @@ test('AmphionLive does not answer its own delayed voice', { skip }, async (t) =>
     instructions,
     tools,
     routeTools: true,
+    requireInput: true,
     emit: (event) => events.push(event),
   });
   t.after(() => call.close());
