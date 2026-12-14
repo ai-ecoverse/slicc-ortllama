@@ -56,13 +56,14 @@ export const amphion = {
     }
     const variants = Object.keys(bundles);
     if (!variants.length) return null;
+    const talker = await files.exists('talker/bundle.json');
     return {
       variants,
       defaultVariant: variants[0],
       bundles,
-      talker: await files.exists('talker/bundle.json'),
+      talker,
       inputModalities: ['audio', 'text'],
-      outputModalities: ['text', 'tool_calls'],
+      outputModalities: ['text', 'tool_calls', ...(talker ? ['audio'] : [])],
       contextLength: CONTEXT,
     };
   },
@@ -84,9 +85,18 @@ export const amphion = {
     });
     const vocab = vocabulary(await files.json(`${variant}/tokens.json`), config.pad);
     const graphs = await loadGraphs(backend, files, variant, config, shared);
+    let talker;
+    async function speaker() {
+      const { Tokenizer } = await import('@huggingface/tokenizers');
+      talker ??= await amphion.loadTalker({ backend, files, Tokenizer });
+      return talker;
+    }
     return {
+      sampleRate: 16000,
+      blockSize: SAMPLES,
+      speaker: info.talker ? speaker : undefined,
       call: (options) => startCall(graphs.stream(), features.stream(), config, vocab, options),
-      release: graphs.release,
+      release: () => Promise.all([graphs.release(), talker?.release()]),
     };
   },
   checkOverrides: () => ({}),

@@ -1,6 +1,7 @@
 import { WebSocketServer } from 'ws';
 import { errorBody, HttpError } from '../http/errors.js';
 import { allowedHost, allowedOrigin, authorized } from '../http/server.js';
+import { DuplexSession } from './duplex.js';
 import { RealtimeSession } from './session.js';
 
 const KEY_PROTOCOL = 'openai-insecure-api-key.';
@@ -42,8 +43,10 @@ export function checkUpgrade(req, options = {}) {
   const url = new URL(req.url, 'http://ortllama');
   if (url.pathname !== '/v1/realtime')
     return new HttpError(404, `no WebSocket route for ${url.pathname}`, { code: 'unknown_route' });
-  if (url.searchParams.get('intent') !== 'transcription')
-    return new HttpError(400, 'only intent=transcription is supported', { param: 'intent' });
+  if (!['transcription', 'duplex'].includes(url.searchParams.get('intent')))
+    return new HttpError(400, 'expected intent=transcription or intent=duplex', {
+      param: 'intent',
+    });
   const keyed = protocolsOf(req).find((p) => p.startsWith(KEY_PROTOCOL));
   const viaProtocol = options.apiKey && keyed === `${KEY_PROTOCOL}${options.apiKey}`;
   if (!viaProtocol && !authorized(req, options.apiKey))
@@ -81,11 +84,15 @@ export function attachRealtime(server, { catalog, runtime, idleMs = IDLE_MS, ...
   });
   const sessions = new Map();
   let closing = false;
-  const connect = (ws) => {
-    const session = new RealtimeSession({
+  const connect = (ws, req) => {
+    const duplex = new URL(req.url, 'http://ortllama').searchParams.get('intent') === 'duplex';
+    const Session = duplex ? DuplexSession : RealtimeSession;
+    const session = new Session({
       catalog,
       runtime,
+      end: () => ws.close(1000, 'session ended'),
       send: (event) => {
+        if (duplex && ws.bufferedAmount > MAX_PAYLOAD) return ws.close(1013, 'slow consumer');
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(event));
       },
     });

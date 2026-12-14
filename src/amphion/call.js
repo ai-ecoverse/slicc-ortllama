@@ -51,48 +51,31 @@ function turns(preset) {
   };
 }
 
-export async function startCall(graphs, features, config, vocab, options = {}) {
-  const { tools = [], instructions, emit = () => {}, progress = () => {} } = options;
-  const { pad, header, end, tool } = config;
-  const turn = turns(config.preset);
-  const decode = vocab.decoder();
-  const allowTools = tools.length > 0;
-  const { choices, routes, definitions } = toolOptions(vocab, tools, options.routeTools);
-  const waiting = new Set();
+function mailbox(emit) {
+  const waiting = new Map();
   const pending = [];
-  let previous = pad;
-  let speaking = false;
-  let replay;
-  let closed = false;
-  let busy = false;
   let callId = 0;
   let textId = 0;
-  let resultWait = Infinity;
-  let decide = true;
-
-  async function insert(ids) {
-    for (const id of ids) await graphs.step(id, { skip: true });
-  }
 
   function send(text) {
-    if (closed) return false;
+    if (pending.length >= 16) return false;
     pending.push({ role: 'user', text: `[USER TEXT #${++textId}] ${text.slice(0, 512)}` });
     return true;
   }
 
   function result(id, text, failed = false) {
-    if (closed || !waiting.delete(id)) return false;
+    const label = waiting.get(id);
+    if (!waiting.delete(id)) return false;
     pending.push({
       role: 'tool',
-      text: `result ${failed ? 'failed' : 'done'}\n${text.slice(0, 512)}`,
+      text: `result ${failed ? 'failed' : 'done'}\n${label}${text.slice(0, 512)}`,
     });
     return true;
   }
 
   function dispatch(call, raw) {
-    previous = end;
     const key = ++callId;
-    waiting.add(key);
+    waiting.set(key, call ? `${call.name} #${key}: ` : '');
     if (call) emit({ type: 'tool_call', id: key, ...call });
     else {
       emit({ type: 'tool_rejected', id: key, raw });
@@ -100,11 +83,35 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
     }
   }
 
+  return { pending, send, result, dispatch };
+}
+
+export async function startCall(graphs, features, config, vocab, options = {}) {
+  const { tools = [], instructions, emit = () => {}, progress = () => {} } = options;
+  const { pad, header, end, tool } = config;
+  const turn = turns(config.preset);
+  const decode = vocab.decoder();
+  const allowTools = tools.length > 0;
+  const { choices, routes, definitions } = toolOptions(vocab, tools, options.routeTools);
+  const { pending, send, result, dispatch } = mailbox(emit);
+  let previous = pad;
+  let speaking = false;
+  let replay;
+  let closed = false;
+  let busy = false;
+  let resultWait = Infinity;
+  let decide = true;
+
+  async function insert(ids) {
+    for (const id of ids) await graphs.step(id, { skip: true });
+  }
+
   async function route() {
     decide = false;
     const path = await graphs.choose(tool, routes);
     if (path === routes.at(-1)) return false;
     await insert([tool, ...path]);
+    previous = end;
     dispatch({ name: tools[routes.indexOf(path)].name, arguments: {} });
     return true;
   }
@@ -139,6 +146,7 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
     if (token === tool) {
       finish(false);
       const { call, raw } = await decodeCall(graphs, config, vocab, tools, choices);
+      previous = end;
       dispatch(call, raw);
     } else if (token === end) finish(false);
     else if (speaking && token !== pad) {
@@ -184,6 +192,7 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
   }
 
   function close() {
+    if (closed) return;
     closed = true;
     if (!busy) graphs.close();
   }
@@ -203,9 +212,16 @@ export async function startCall(graphs, features, config, vocab, options = {}) {
   }
 
   return {
-    send,
-    result,
+    send: (text) => !closed && send(text),
+    result: (id, text, failed) => !closed && result(id, text, failed),
     close,
+    cancel() {
+      if (busy || closed || !speaking) return false;
+      previous = pad;
+      finish(true);
+      replay = null;
+      return true;
+    },
     async push(pcm) {
       if (closed || busy) throw new Error('Call is closed or busy');
       if (pcm.length !== SAMPLES) throw new RangeError('Expected 2560 mono samples at 16 kHz');

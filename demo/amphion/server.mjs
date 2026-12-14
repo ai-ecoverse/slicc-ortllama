@@ -18,13 +18,13 @@ for (const name of [
   'transcribe.js',
   'echo.js',
   'worker.js',
-  'speech.js',
   'tools.js',
   'scope.js',
 ]) {
   assets.set('/' + name, new URL(name, root));
 }
 assets.set('/', assets.get('/index.html'));
+assets.set('/speech.js', new URL('../../src/realtime/speech.js', root));
 for (const name of [
   'engines/amphion',
   'engines/decoder/sample',

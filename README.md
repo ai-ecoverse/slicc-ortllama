@@ -4,7 +4,7 @@
 [![CI](https://github.com/ai-ecoverse/slicc-ortllama/actions/workflows/ci.yml/badge.svg)](https://github.com/ai-ecoverse/slicc-ortllama/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/ai-ecoverse/slicc-ortllama)](LICENSE)
 
-A local model server: ONNX models on [ONNX Runtime](https://onnxruntime.ai), served over OpenAI-style HTTP APIs. It does chat with tools, reasoning and images, decisions, embeddings, transcription (batch and realtime) and text to speech. The same code runs in two places:
+A local model server: ONNX models on [ONNX Runtime](https://onnxruntime.ai), served over OpenAI-style HTTP APIs. It does chat with tools, reasoning and images, decisions, embeddings, transcription (batch and realtime), text to speech and [full-duplex voice calls](#duplex-voice-sessions). The same code runs in two places:
 - **In the browser**, as a [slicc-kernel](https://github.com/ai-ecoverse/slicc-kernel) program on [slicc-jsh](https://github.com/ai-ecoverse/slicc-jsh)'s `node`, on `onnxruntime-web` (WebGPU, single-threaded WASM as the fallback), listening on the kernel's loopback. The page and the [slicc-agent](https://github.com/ai-ecoverse/slicc-agent) worker reach it as `http://<port>.kernel.localhost`.
 - **On a host**, on Node 24+ with `onnxruntime-node`. Without it, ortllama runs on `onnxruntime-web`'s single-threaded WASM, CPU only, and says so once on stderr.
 
@@ -83,6 +83,7 @@ const runtime = createRuntime({ backend: () => loadBackend() });
 | `POST /v1/embeddings`                   | OpenAI's [embeddings](#embeddings) API, on EmbeddingGemma 2's text model                                                                                                                             |
 | `POST /v1/audio/transcriptions`         | OpenAI's [transcription](#transcription) API, on Whisper, Parakeet TDT and Cohere Transcribe 2                                                                                                       |
 | `GET /v1/realtime?intent=transcription` | OpenAI's [realtime transcription](#realtime-transcription) over WebSocket                                                                                                                            |
+| `GET /v1/realtime?intent=duplex`        | [Duplex voice sessions](#duplex-voice-sessions) with streaming audio, text, interruptions and asynchronous client tools                                                                                |
 | `POST /v1/audio/speech`                 | OpenAI's [text to speech](#speech), on Kokoro-82M and [Phonon 31m English](#phonon)                                                                                                                  |
 | `GET /v1/audio/voices[?model=<id>]`     | the [voices](#voices) of the cached speech models, with engine, language and gender                                                                                                                  |
 | `GET /ortllama/ps`                      | loaded models, their [execution providers](#execution-providers) and size, and the process's memory                                                                                                  |
@@ -230,6 +231,56 @@ Audio is `audio/pcm` at 8–48 kHz (24 kHz by default). Turns are detected by `s
 - **Security.** The WebSocket takes the API key as `Authorization: Bearer` or as the `openai-insecure-api-key.<key>` subprotocol that browsers use, and answers only loopback, `*.localhost` and `ORTLLAMA_ORIGINS` origins.
 - **Models.** `realtime-transcribe` is Whisper; a session's `transcription.model` may name any transcription model, such as a Parakeet TDT export, whose final transcript follows the end of speech after 0.1 s on the host CPU, as does Cohere Transcribe 2 Nano's. A language or prompt the session's model cannot take is refused at `session.update`, with an `error` whose `param` is `session.audio.input.transcription.language` or `.prompt`, and the session keeps its settings.
 - **Memory.** The transcription model and the one Silero VAD session that all sockets share stay loaded while a session is open, so open realtime sessions can push the number of loaded models past `ORTLLAMA_MAX_LOADED`.
+
+### Duplex voice sessions
+
+Connect to `ws://127.0.0.1:11435/v1/realtime?intent=duplex` with the `realtime` subprotocol. This ortllama extension uses the same host, origin and API key checks as realtime transcription. One socket owns one call. The runtime shares the model weights across calls and pins them until the socket closes. Audio, conversation state and pending tool IDs belong to the call.
+
+Try the [WebSocket example](demo/amphion/session.mjs) from a checkout with `npm ci`. Start the server in one terminal.
+
+```sh
+hf download mohsenvand/AmphionLive-1.0-WebGPU --include 'shared/*' '1.7B/*' 'talker/*'
+node src/bin.js serve
+```
+
+In another terminal, ask the model to use the local clock or supply a recording. The example prints the response text to stderr and writes a WAV to redirected stdout. It reads `ORTLLAMA_PORT`, `ORTLLAMA_API_KEY` and `AMPHION_MODEL`. To try another Thinker, cache its directory alongside `shared/*` and `talker/*` and change the model suffix to `:0.6B`, `:4B` or `:9B`.
+
+```sh
+node demo/amphion/session.mjs > clock.wav
+node demo/amphion/session.mjs question.wav > reply.wav
+```
+
+After `session.created`, configure the call once and wait for `session.updated` before streaming. This example requests audio and defines a tool the client can run in the background.
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "type": "duplex",
+    "model": "mohsenvand/AmphionLive-1.0-WebGPU:1.7B",
+    "instructions": "Ask a specialist for difficult questions.",
+    "audio": { "input": { "format": { "type": "audio/pcm", "rate": 16000 } } },
+    "output_modalities": ["audio"],
+    "tools": [{
+      "type": "function",
+      "name": "ask_specialist",
+      "description": "Ask a second model for a concise answer.",
+      "parameters": {
+        "type": "object",
+        "properties": { "question": { "type": "string" } },
+        "required": ["question"]
+      }
+    }]
+  }
+}
+```
+
+- **Input** uses `input_audio_buffer.append` with `audio` containing base64 mono PCM16 little-endian. The input rate defaults to 16 kHz and accepts 8–48 kHz. Send consecutive chunks throughout the call, including silence during replies and tool work. The audio stream advances the model clock. The server resamples and buffers partial blocks. Each `input_audio_buffer.processed` echoes the append's `event_id` as `client_event_id` for flow control. `input_audio_buffer.clear` drops buffered samples and resampler history.
+- **Text** can enter the conversation via `conversation.item.create` with `item` set to `{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello"}]}`. Continue sending audio frames to get a response.
+- **Output** begins at `response.created`. Group `response.output_text.delta` and `response.output_audio.delta` by `response_id`. Each `delta` contains text or base64 mono PCM16 at the rate in `session.updated.session.audio.output.format`. Dots Talker streams at 48 kHz. Choose `["text"]` to skip synthesis. Audio is the default when the model includes a voice.
+- **Interruptions** end a response with `response.done` and `response.status` set to `cancelled`. Drop any queued playback for `response.id`. A client can also send `response.cancel` with the active `response_id`. Normal responses finish with status `completed` after the last audio chunk.
+- **Tools** arrive as `response.output_item.done` with a `function_call` item carrying `name`, JSON-encoded `arguments` and `call_id`. Validate the requested function and arguments locally. Keep audio flowing while your handler runs. Send `conversation.item.create` with `item` set to `{"type":"function_call_output","call_id":"<received ID>","output":"<short result>"}`. Add `"failed":true` for a failed call. IDs are single-use and scoped to the socket. The server never executes client tools. User text and results each allow up to 512 characters. Functions support string parameters, optional enums and required keys.
+- **Lifecycle** uses `error` events for invalid input. A terminal `session.done` reports the reason, including `context_limit` or `input_overflow`. Close the socket to release a call. To change instructions, tools or model, open a fresh session.
 
 ### AmphionLive browser calls
 
@@ -384,6 +435,7 @@ hf download onnx-community/embeddinggemma-2-ONNX --include '*.json' 'onnx/model_
 ### Engines
 
 Engines are picked by the files a model has, not by its name. A model is listed only with the variants whose ONNX graphs are in the cache (both for Whisper, Parakeet TDT and Cohere Transcribe 2), and a `variant` hint in `config.json` that names another one falls back to the engine's default, so MLX, PyTorch and safetensors checkpoints that share a config with an ONNX export, such as `mlx-community/whisper-large-v3-turbo`, stay out of `ortllama ls` and `/v1/models`. Each engine in `src/engines/` gets ONNX Runtime from the caller and provides `detect`, `missing`, `include`, `load`, `checkOverrides` and `check`.
+- **AmphionLive** implements the `duplex` capability. A loaded engine supplies `sampleRate`, `blockSize` and a `call({ instructions, tools, routeTools, emit })` factory. Each call accepts audio blocks with `push`, user text with `send` and late tool results with `result`. Use `cancel` to interrupt a reply and `close` to release call state. The optional `speaker()` loads Dots Talker on demand. See the [browser example](#amphionlive-browser-calls) and [WebSocket example](#duplex-voice-sessions).
 - **Decoder.** Runs the transformers.js layout (`onnx/decoder_model_merged*.onnx` with `embed_tokens*.onnx`, or `onnx/model*.onnx`; variants are its quantizations, such as `q4f16`) and the onnxruntime-genai layout (`genai_config.json`, one variant per folder), with the model's own chat template and, when the export has one, its `vision_encoder*.onnx`. A small profile per family, chosen from the template, parses tool calls and reasoning; Mistral's `[TOOL_CALLS]name[ARGS]{…}` and `[THINK]…[/THINK]` are built in, and control-token names in client text are escaped so they cannot inject one. Ministral 3 models known to work, all with image input, at `q4f16` with the `fp16` vision encoder, with the load time and then prefill / decode tokens per second for a 1,550-token prompt and 128 new tokens on an M4 Max:
 
 | Model                                                               | Download | Host CPU        | Host WebGPU      | Kernel WebGPU   |
@@ -548,6 +600,7 @@ Each integration test runs when its models are in the Hugging Face cache; `ORTLL
 | Kev                             | `ai-ecoverse/kev.js/kev-0.8b`                                                                                                                                                              |
 | kev-ministral, its base weights | `ai-ecoverse/kev-ministral/kev-ministral-3b`                                                                                                                                               |
 | Whisper                         | `onnx-community/whisper-tiny`                                                                                                                                                              |
+| Duplex voice sessions           | `mohsenvand/AmphionLive-1.0-WebGPU:1.7B` with `shared/` and `talker/` (set `AMPHION_TEST_MODEL` to test another cached variant)                                                            |
 | Realtime                        | `onnx-community/whisper-tiny`, `onnx-community/silero-vad`                                                                                                                                 |
 | Parakeet TDT                    | `ai-ecoverse/Underdog-Bark-3.0-ONNX` (`fp32`, `fp16`, `q8`, `q4f16`; the mel, encoder and parity clip tests read the export's `fixture/` and `export/clips/`), `onnx-community/silero-vad` |
 | Cohere Transcribe 2             | `onnx-community/cohere-transcribe-2.0-nano-ONNX` (its default variant), `onnx-community/silero-vad`                                                                                        |

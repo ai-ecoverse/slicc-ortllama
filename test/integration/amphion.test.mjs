@@ -8,7 +8,6 @@ import voice from 'espeak-ng';
 import { captions } from '../../demo/amphion/captions.js';
 import { echoFilter } from '../../demo/amphion/echo.js';
 import { demoServer } from '../../demo/amphion/server.mjs';
-import { speech } from '../../demo/amphion/speech.js';
 import { instructions, tools } from '../../demo/amphion/tools.js';
 import { transcriber } from '../../demo/amphion/transcribe.js';
 import { talkerFiles } from '../../src/amphion/talker.js';
@@ -16,6 +15,7 @@ import { toMono16k } from '../../src/audio/pcm.js';
 import { createRuntime, openCatalog } from '../../src/index.js';
 import { loadBackend } from '../../src/ort/node.js';
 import { loadBackend as webBackend } from '../../src/ort/web.js';
+import { speech } from '../../src/realtime/speech.js';
 import { hubCache, REPO, SHA } from './hub.mjs';
 
 const names = ['layers-0', 'fusion', 'yield', 'readout'];
