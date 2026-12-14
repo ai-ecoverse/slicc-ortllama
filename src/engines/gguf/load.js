@@ -40,7 +40,7 @@ export function deviceFor(executionProviders) {
 
 export async function gpuFor(
   track,
-  { navigator = globalThis.navigator, library = () => optional(DAWN) } = {}
+  { navigator = globalThis.navigator, library = () => optional(DAWN), what = 'GGUF models' } = {}
 ) {
   if (track !== 'node') {
     if (!navigator?.gpu) throw new Error('WebGPU is not available here');
@@ -50,9 +50,7 @@ export async function gpuFor(
   try {
     module = await library();
   } catch (error) {
-    throw new Error(
-      `WebGPU for GGUF models on Node needs the npm package ${DAWN}: ${error.message}`
-    );
+    throw new Error(`WebGPU for ${what} on Node needs the npm package ${DAWN}: ${error.message}`);
   }
   dawn ??= module.create([]);
   return { gpu: dawn, globals: module.globals ?? {} };
