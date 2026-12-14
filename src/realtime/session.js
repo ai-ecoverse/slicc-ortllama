@@ -29,7 +29,7 @@ export function stablePrefix(a, b) {
   return x.slice(0, n);
 }
 
-function randomId(prefix) {
+export function randomId(prefix) {
   return `${prefix}_${globalThis.crypto.randomUUID().replaceAll('-', '').slice(0, 20)}`;
 }
 

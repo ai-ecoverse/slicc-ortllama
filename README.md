@@ -99,6 +99,7 @@ const runtime = createRuntime({ backend: () => loadBackend() });
 | `POST /v1/dexter/step`                  | one Dexter-1 computer-use step: where the cursor goes next, and what gesture it plays                         |
 | `POST /v1/audio/transcriptions`         | OpenAI transcription on Whisper, Parakeet TDT and Cohere Transcribe 2                                         |
 | `GET /v1/realtime?intent=transcription` | OpenAI realtime transcription over WebSocket, with Silero VAD turn detection                                  |
+| `GET /v1/realtime?intent=duplex`        | [Full-duplex calls](#full-duplex-calls) with streaming audio, text, interruptions and client tools             |
 | `POST /v1/audio/speech`                 | OpenAI text to speech on Kokoro-82M and Phonon 31m English                                                    |
 | `GET /v1/audio/voices[?model=<id>]`     | the voices of the cached speech models, with language and gender                                              |
 | `GET /ortllama/ps`                      | loaded models, their execution providers and size, and the process's memory                                   |
@@ -114,6 +115,36 @@ Good to know:
 - **Dexter** keeps no state: the client sends two frames and the last 60 cursor states, and plays the answer.
 
 `@ai-ecoverse/slicc-ortllama/pi-audio` builds [pi-audio](https://github.com/ai-ecoverse/pi-audio#models-and-adapters) models for these routes: `transcriptionModel`, `realtimeTranscriptionModel` and `speechModel`, or all three with `voiceModels(baseUrl)` (default `http://127.0.0.1:11435/v1`).
+
+### Full-duplex calls
+
+[AmphionLive](https://huggingface.co/mohsenvand/AmphionLive-1.0-WebGPU) keeps listening while it speaks or waits for a tool. To try it from a checkout, run `npm ci`, cache the speech encoder, a Thinker and Dots Talker, then start the browser demo.
+
+```sh
+hf download mohsenvand/AmphionLive-1.0-WebGPU --include 'shared/*' '1.7B/*' 'talker/*'
+node demo/amphion/server.mjs
+```
+
+Open [the demo](http://localhost:4397) in a WebGPU browser. **Start call** uses the microphone. Speak over a reply to interrupt it, or use **Try a tool** without a microphone. Inference runs in the browser. Add `'0.6B/*'`, `'4B/*'` or `'9B/*'` to the download to try other Thinkers. Set `AMPHION_MODEL=mohsenvand/AmphionLive-1.0-WebGPU:9B` to start with 9B. Remote microphone access needs HTTPS.
+
+The demo uses cached Whisper Base for captions by default. To compare it with Cohere Transcribe 2 Nano, restart the demo with both models and choose one beside **Transcript** before a call.
+
+```sh
+hf download onnx-community/whisper-base --include '*.json' 'onnx/encoder_model_quantized.onnx' 'onnx/decoder_model_merged_quantized.onnx'
+hf download onnx-community/cohere-transcribe-2.0-nano-ONNX --include '*.json' 'alignment_tokenizer/*.json' 'onnx/encoder_model_q4f16.onnx*' 'onnx/decoder_model_merged_q4f16.onnx*'
+AMPHION_CAPTIONS=onnx-community/whisper-base:q8,onnx-community/cohere-transcribe-2.0-nano-ONNX:q4f16 node demo/amphion/server.mjs
+```
+
+The Thinker hears audio directly, so it can interpret speech differently from the captions. The demo checks spoken dice requests against the final English caption. Without captions, use **Roll the dice**. Set `AMPHION_CAPTIONS` to an empty string to disable captions.
+
+For a server-side call, start `node src/bin.js serve` and run the [WebSocket example](demo/amphion/session.mjs) in another terminal. It prints the reply and saves the speech.
+
+```sh
+node demo/amphion/session.mjs > clock.wav
+node demo/amphion/session.mjs question.wav > reply.wav
+```
+
+Connect one socket per call with the `realtime` subprotocol. After `session.created`, send `session.update` with `type: "duplex"` inside `session` and wait for `session.updated`. Keep sending mono PCM16, including silence, to advance the call. Return tool results asynchronously with `function_call_output`. Discard queued audio for cancelled responses. The [duplex tests](test/integration/duplex.test.mjs) cover the wire protocol and the [AmphionLive tests](test/integration/amphion.test.mjs) show how to use the engine directly.
 
 ## Models
 
@@ -160,6 +191,7 @@ ortllama picks an engine by the files a model has, not by its name, so any expor
 | whisper            | `model_type: "whisper"`, `onnx/encoder_model*.onnx` and `onnx/decoder_model_merged*.onnx`                                                 | `onnx-community/whisper-{tiny,base}`, `onnx-community/whisper-large-v3-turbo:q4`                                                              |
 | parakeet           | `model_type: "parakeet_tdt"`, `onnx/encoder_model*.onnx` and `onnx/decoder_joint_model*.onnx`                                             | `ai-ecoverse/Underdog-Bark-3.0-ONNX` (English; `q8` from revision `31f3aba`)                                                                  |
 | cohere-transcribe  | `model_type: "cohere_asr_v2"`, `onnx/encoder_model*.onnx` and `onnx/decoder_model_merged*.onnx`                                           | `onnx-community/cohere-transcribe-2.0-nano-ONNX` (14 languages), `onnx-community/cohere-transcribe-2.0-ONNX`                                   |
+| amphionlive        | `shared/`, a Thinker directory with `bundle.json` and weights, optional `talker/`                                                            | `mohsenvand/AmphionLive-1.0-WebGPU` (0.6B, 1.7B, 4B, 9B)                                                                                    |
 | kokoro             | `onnx/model*.onnx` with `voices/*.bin`                                                                                                    | `onnx-community/Kokoro-82M-v1.0-ONNX` (English, Spanish, French, Hindi, Italian, Brazilian Portuguese)                                       |
 | phonon             | `onnx/text_conditioner.onnx`, `flow_lm_main`, `flow_lm_flow`, `mimi_decoder`, `voices/<name>.bin`                                         | `ai-ecoverse/phonon-31m-en-ONNX` (37 English voices)                                                                                           |
 | silero             | Silero VAD's `onnx/model.onnx`                                                                                                            | `onnx-community/silero-vad`                                                                                                                   |

@@ -58,9 +58,10 @@ export function createFeatures({
   normalize_epsilon: epsilon = 1e-5,
   mel_fmin: fmin = 0,
   mel_fmax: fmax = rate / 2,
+  mel_filters: bank,
 } = {}) {
   const bins = nFft / 2 + 1;
-  const filters = sparseFilters(slaneyFilters(nFft, mels, rate, fmin, fmax), mels, bins);
+  const filters = sparseFilters(bank ?? slaneyFilters(nFft, mels, rate, fmin, fmax), mels, bins);
   const offset = Math.floor((nFft - win) / 2);
   const window = new Float64Array(nFft);
   for (let i = 0; i < win; i++)
@@ -76,8 +77,7 @@ export function createFeatures({
   const floor = f32(guard);
   const epsilon32 = f32(epsilon);
 
-  function melFrame(signal, t, out) {
-    const base = t * hop - half;
+  function melFrame(signal, t, out, base = t * hop - half) {
     for (let j = 0; j < nFft; j++) {
       const k = base + j;
       frame[j] = k >= 0 && k < signal.length ? f32(signal[k] * window[j]) : 0;
@@ -115,6 +115,20 @@ export function createFeatures({
     rate,
     hop,
     lead,
+    stream() {
+      const tail = new Float32Array(nFft);
+      return (pcm) => {
+        const signal = new Float32Array(nFft + pcm.length);
+        signal.set(tail);
+        signal.set(pcm, nFft);
+        tail.set(signal.subarray(pcm.length));
+        for (let n = signal.length - 1; n > 0; n--) signal[n] -= f32(coefficient * signal[n - 1]);
+        const frames = Math.floor(pcm.length / hop);
+        const features = new Float32Array(frames * mels);
+        for (let t = 0; t < frames; t++) melFrame(signal, t, features, t * hop);
+        return features;
+      };
+    },
     compute(audio) {
       const length = lead + audio.length;
       const signal = new Float32Array(length);

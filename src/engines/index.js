@@ -1,3 +1,4 @@
+import { amphion } from './amphion.js';
 import { cohere } from './cohere.js';
 import { decoder } from './decoder/index.js';
 import { dexter } from './dexter/index.js';
@@ -12,6 +13,7 @@ import { systemone } from './systemone.js';
 import { whisper } from './whisper.js';
 
 export const ENGINES = [
+  amphion,
   systemone,
   jev,
   whisper,
