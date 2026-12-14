@@ -67,7 +67,7 @@
     "@huggingface/tokenizers": "0.2.0",
     "@jsquash/webp": "1.5.0",
     "fast-png": "8.0.0",
-    "fflate": "0.8.3",
+    "fflate": "0.8.4",
     "jpeg-js": "0.4.4",
     "libopus-wasm": "0.5.1",
     "onnxruntime-web": "1.31.1",
