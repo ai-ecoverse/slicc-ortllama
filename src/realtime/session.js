@@ -202,7 +202,7 @@ export class RealtimeSession {
   }
 
   async prepare(config) {
-    const resolved = await this.catalog.resolve(config.model);
+    const resolved = await this.catalog.resolve(config.model, { language: config.language });
     if (resolved.engine.capability !== 'transcription')
       throw invalid(
         `model ${resolved.id} does not transcribe audio`,

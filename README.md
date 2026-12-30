@@ -99,7 +99,7 @@ const runtime = createRuntime({ backend: () => loadBackend() });
 | `POST /v1/systemone`                    | TypeSafe's System One decisions on Kev, kev-ministral and Jev-Omni, with an optional `image`                   |
 | `POST /v1/embeddings`                   | OpenAI embeddings on EmbeddingGemma 2, at 768, 512, 256 or 128 dimensions                                    |
 | `POST /v1/dexter/step`                  | one Dexter-1 computer-use step: where the cursor goes next, and what gesture it plays                         |
-| `POST /v1/audio/transcriptions`         | OpenAI transcription on Whisper, Parakeet TDT and Cohere Transcribe 2                                         |
+| `POST /v1/audio/transcriptions`         | OpenAI transcription on Whisper, Parakeet TDT, Cohere Transcribe 2 and [TinyASR](#tinyasr)                                         |
 | `GET /v1/realtime?intent=transcription` | OpenAI realtime transcription over WebSocket, with Silero VAD turn detection                                  |
 | `GET /v1/realtime?intent=duplex`        | [Full-duplex calls](#full-duplex-calls) with streaming audio, text, interruptions and client tools             |
 | `POST /v1/audio/speech`                 | OpenAI text to speech on Kokoro-82M and Phonon 31m English                                                    |
@@ -193,15 +193,38 @@ ortllama picks an engine by the files a model has, not by its name, so any expor
 | whisper            | `model_type: "whisper"`, `onnx/encoder_model*.onnx` and `onnx/decoder_model_merged*.onnx`                                                 | `onnx-community/whisper-{tiny,base}`, `onnx-community/whisper-large-v3-turbo:q4`                                                              |
 | parakeet           | `model_type: "parakeet_tdt"`, `onnx/encoder_model*.onnx` and `onnx/decoder_joint_model*.onnx`                                             | `ai-ecoverse/Underdog-Bark-3.0-ONNX` (English; `q8` from revision `31f3aba`)                                                                  |
 | cohere-transcribe  | `model_type: "cohere_asr_v2"`, `onnx/encoder_model*.onnx` and `onnx/decoder_model_merged*.onnx`                                           | `onnx-community/cohere-transcribe-2.0-nano-ONNX` (14 languages), `onnx-community/cohere-transcribe-2.0-ONNX`                                   |
+| tinyasr            | Language packs (`*.tzf.gz`) and `silero_vad.onnx.gz` in `models/` or the model directory | [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) |
 | amphionlive        | `shared/`, a Thinker directory with `bundle.json` and weights, optional `talker/`                                                            | `mohsenvand/AmphionLive-1.0-WebGPU` (0.6B, 1.7B, 4B, 9B)                                                                                    |
 | kokoro             | `onnx/model*.onnx` with `voices/*.bin`                                                                                                    | `onnx-community/Kokoro-82M-v1.0-ONNX` (English, Spanish, French, Hindi, Italian, Brazilian Portuguese)                                       |
 | phonon             | `onnx/text_conditioner.onnx`, `flow_lm_main`, `flow_lm_flow`, `mimi_decoder`, `voices/<name>.bin`                                         | `ai-ecoverse/phonon-31m-en-ONNX` (37 English voices)                                                                                           |
 | silero             | Silero VAD's `onnx/model.onnx`                                                                                                            | `onnx-community/silero-vad`                                                                                                                   |
 | gguf, gguf-decisions | `*.gguf`, with `mmproj` projectors for images                                                                                           | [experimental](#gguf-experimental)                                                                                                            |
 
-Variants are an export's quantizations, such as `q4f16` or `q8`. Each engine picks a default, and a hint in `config.json` changes it: `{ "hints": { "ai-ecoverse/Underdog-Bark-3.0-ONNX": { "variant": "q4f16" } } }`. Put another model behind a role with `ortllama alias chat ai-ecoverse/Ministral-3-8B-Instruct-2512-ONNX`.
+Variants are usually quantizations such as `q4f16` or `q8`. TinyASR uses language packs as variants. Each engine picks a default, and a hint in `config.json` changes it: `{ "hints": { "ai-ecoverse/Underdog-Bark-3.0-ONNX": { "variant": "q4f16" } } }`. Put another model behind a role with `ortllama alias chat ai-ecoverse/Ministral-3-8B-Instruct-2512-ONNX`.
 
 Licences to know: Underdog Bark 3.0 is CC-BY-4.0 (Conway Research, from NVIDIA's parakeet-tdt-0.6b-v3 and Moondream's parakeet-ultra), and its `NOTICE` comes with every variant. Cohere Transcribe 2 and Phonon 31m English are Apache-2.0.
+
+### TinyASR
+
+Install [tinyasr-webgpu](https://github.com/Besdroxk/tinyasr-webgpu) and cache a single [language pack](https://huggingface.co/TelegramMessenger/TinyASR/tree/main/models) with its support files. This example covers English, Russian and Ukrainian.
+
+```sh
+npm install tinyasr-webgpu@0.1.1
+hf download TelegramMessenger/TinyASR --include models/en-ru-uk.tzf.gz models/silero_vad.onnx.gz models/tinylid.bin.gz models/tinypar.tpar.gz
+ortllama check TelegramMessenger/TinyASR:en-ru-uk
+```
+
+With `ortllama serve` running, request `verbose_json` for punctuated text, segments and a `words` array. Each entry contains the recognized `word` and its `start` and `end` times in seconds.
+
+```sh
+curl -s localhost:11435/v1/audio/transcriptions -F file=@clip.wav \
+  -F model=TelegramMessenger/TinyASR -F language=en -F response_format=verbose_json
+```
+
+- **Choose a pack.** Add French and German with `hf download TelegramMessenger/TinyASR models/fr-de.tzf.gz`. With `model=TelegramMessenger/TinyASR`, the server selects a cached pack that supports `language`. Use `TelegramMessenger/TinyASR:fr-de` to pin it. `GET /v1/models` lists language codes by pack in `ortllama.languages`. The default is `en-ru-uk` when cached, otherwise the first pack alphabetically.
+- **Detect the language.** Omit `language` or pass `auto` to detect the language within the selected pack. Without `tinylid.bin.gz`, omitting the language selects the first language and explicit `auto` requires a single-language pack. The compressed Silero file is required. `tinypar.tpar.gz` adds paragraph breaks. Use `prompt` for names or terms that should guide recognition.
+- **Run offline.** The encoder uses WebGPU with WASM fallback. On Node, install `webgpu@0.6.2` alongside the native ONNX runtime for GPU access. Set `ORTLLAMA_EP=cpu` to force WASM. The runtime reads the installed WASM files and verified Hub cache locally.
+- **Transcribe live.** Use the same model and language in `session.audio.input.transcription` on `/v1/realtime?intent=transcription`. For automatic turn detection, also cache the server's [Silero VAD](#roles). For manual commits set `session.audio.input.turn_detection` to `null`.
 
 ### GGUF (experimental)
 
@@ -223,7 +246,8 @@ Model-specific libraries are never installed with ortllama; install the ones you
 | [`@audio/decode-aac`](https://github.com/audiojs/decode/tree/master/packages/decode-aac) | AAC input without WebCodecs | GPL-2.0 (FAAD2)                                                                      |
 | [`@audio/encode-aac`](https://github.com/audiojs/encode/tree/main/packages/encode-aac)   | `aac` output without WebCodecs | MIT, and the Fraunhofer FDK AAC licence, which grants no patent licence              |
 | [`mediabunny`](https://github.com/Vanilagy/mediabunny) with `@mediabunny/aac-encoder` | `aac` output on host Node    | MPL-2.0; the encoder is FFmpeg's                                                     |
-| `@wllama/wllama`, `webgpu`                                 | GGUF models; Dexter's WebGPU runner on Node              | MIT                                                                                  |
+| [`tinyasr-webgpu`](https://github.com/Besdroxk/tinyasr-webgpu) 0.1.1 | TinyASR | Apache-2.0 |
+| `@wllama/wllama`, `webgpu`                                 | GGUF models and Node WebGPU for Dexter and TinyASR              | MIT                                                                                  |
 
 AAC uses Chrome's WebCodecs first where it can (decoding everywhere, encoding on macOS, Windows and Android).
 

@@ -38,6 +38,7 @@ export function formatTranscript(result, format) {
       duration,
       text: result.text,
       segments: result.segments.map((s) => ({ ...s, start: round(s.start), end: round(s.end) })),
+      ...(result.words ? { words: result.words } : {}),
       usage,
     };
   return {
@@ -65,7 +66,9 @@ export function transcriptionRoutes({ catalog, runtime, aac, decode = decodeFile
         const format = fields.response_format || 'json';
         if (!FORMATS.has(format))
           throw badRequest(`response_format ${format} is not supported`, 'response_format');
-        const resolved = await catalog.resolve(fields.model || 'transcribe');
+        const resolved = await catalog.resolve(fields.model || 'transcribe', {
+          language: fields.language,
+        });
         if (resolved.engine.capability !== 'transcription')
           throw badRequest(
             `model ${resolved.id} does not transcribe audio${routeHint(resolved)}`,

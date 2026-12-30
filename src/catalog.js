@@ -169,7 +169,7 @@ export function createCatalog({ cache, home, config, modelPath = [], engines = E
   const aliases = aliasesOf(config);
   const hints = config.hints ?? {};
 
-  async function resolveLocal(id, variant) {
+  async function resolveLocal(id, variant, language) {
     const dirs = (await localDirs(modelPath, engines)).filter((m) => m.id === id);
     const match = dirs.find((m) => m.found) ?? dirs.find((m) => m.root) ?? dirs[0];
     if (!match) throw notFound(`model ${id} is not in ORTLLAMA_MODEL_PATH`);
@@ -180,9 +180,43 @@ export function createCatalog({ cache, home, config, modelPath = [], engines = E
       files: match.files,
       found: match.found,
       variant,
+      language,
       revision: null,
       repo: null,
       subfolder: '',
+    });
+  }
+
+  async function resolveHub(parsed, language) {
+    const { repo, subfolder, revision, variant } = parsed;
+    const id = formatModelId({ repo, subfolder });
+    const rev = await resolveRevision(cache, repo, revision ?? 'main');
+    const root = rev && hubFiles(cache, repo, rev.snapshot);
+    const files = subfolder ? root?.sub(subfolder) : root;
+    const present = files && (await isDir(files.root));
+    const found = present && (await detectEngine(files, engines));
+    if (!found) {
+      const known = engines.find((engine) => engine.repo === repo);
+      const recommended = await known?.downloadFiles?.(parsed, language);
+      if (present && !recommended)
+        throw unrunnable(id, 'in the cache', await strayOnnx(files, detectedIn(files, engines)));
+      const include = recommended ?? (subfolder ? [`${subfolder}/*`] : []);
+      const hint = downloadHint(repo, { revision, include });
+      if (!rev) throw notFound(`model ${id} is not in the Hugging Face cache; run: ${hint}`);
+      if (!present)
+        throw notFound(`model ${id} has no files ortllama can run in the cache; run: ${hint}`);
+      throw notFound(`model ${id} is incomplete; run: ${hint}`, 'model_incomplete');
+    }
+    return finish({
+      id,
+      files,
+      found,
+      variant,
+      language,
+      revision: rev.sha,
+      repo,
+      subfolder,
+      requestedRevision: revision,
     });
   }
 
@@ -205,15 +239,21 @@ export function createCatalog({ cache, home, config, modelPath = [], engines = E
     files,
     found,
     variant,
+    language,
     revision,
     repo,
     subfolder,
     requestedRevision = null,
   }) {
     const { engine } = found;
-    const asked = variant ?? hintedVariant(found.info, hints[id]);
+    const preferred = hintedVariant(found.info, hints[id]);
+    const asked = variant ?? engine.selectVariant?.(found.info, preferred, language) ?? preferred;
     const mode = found.info.modes?.[asked];
-    if (!found.info.variants.includes(asked) && !mode) {
+    if (
+      !found.info.variants.includes(asked) &&
+      !found.info.knownVariants?.includes(asked) &&
+      !mode
+    ) {
       throw notFound(
         `model ${id} has no variant ${asked}; it has ${[...found.info.variants, ...Object.keys(found.info.modes ?? {})].join(', ')}`,
         'variant_not_found'
@@ -263,14 +303,14 @@ export function createCatalog({ cache, home, config, modelPath = [], engines = E
     home,
     cache,
     aliases,
-    async resolve(requested) {
+    async resolve(requested, { language } = {}) {
       if (typeof requested !== 'string' || requested.trim() === '')
         throw badRequest('model is required', 'model');
       const target = aliases[requested] ?? requested;
       const [localId, localVariant = null] = target.split(':');
       if (localId.startsWith('local/'))
         return {
-          ...(await resolveLocal(localId, localVariant)),
+          ...(await resolveLocal(localId, localVariant, language)),
           alias: target === requested ? null : requested,
         };
       let parsed;
@@ -279,33 +319,7 @@ export function createCatalog({ cache, home, config, modelPath = [], engines = E
       } catch (error) {
         throw badRequest(error.message, 'model');
       }
-      const { repo, subfolder, revision, variant } = parsed;
-      const id = formatModelId({ repo, subfolder });
-      const rev = await resolveRevision(cache, repo, revision ?? 'main');
-      const include = subfolder ? [`${subfolder}/*`] : [];
-      if (!rev)
-        throw notFound(
-          `model ${id} is not in the Hugging Face cache; run: ${downloadHint(repo, { revision, include })}`
-        );
-      const root = hubFiles(cache, repo, rev.snapshot);
-      const files = subfolder ? root.sub(subfolder) : root;
-      if (!(await isDir(files.root)))
-        throw notFound(
-          `model ${id} has no files ortllama can run in the cache; run: ${downloadHint(repo, { revision, include })}`
-        );
-      const found = await detectEngine(files, engines);
-      if (!found)
-        throw unrunnable(id, 'in the cache', await strayOnnx(files, detectedIn(files, engines)));
-      const resolved = await finish({
-        id,
-        files,
-        found,
-        variant,
-        revision: rev.sha,
-        repo,
-        subfolder,
-        requestedRevision: revision,
-      });
+      const resolved = await resolveHub(parsed, language);
       return { ...resolved, alias: target === requested ? null : requested };
     },
     async list() {

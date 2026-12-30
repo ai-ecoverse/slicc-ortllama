@@ -10,6 +10,7 @@ import { parakeet } from './parakeet.js';
 import { phonon } from './phonon.js';
 import { silero } from './silero.js';
 import { systemone } from './systemone.js';
+import { tinyasr } from './tinyasr.js';
 import { whisper } from './whisper.js';
 
 export const ENGINES = [
@@ -19,6 +20,7 @@ export const ENGINES = [
   whisper,
   parakeet,
   cohere,
+  tinyasr,
   dexter,
   silero,
   kokoro,
