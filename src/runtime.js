@@ -196,11 +196,11 @@ export class Runtime {
     const started = this.now();
     await verifyModel(resolved, { read: backend.track === 'node' ? 'stream' : 'whole' });
     const { order, source } = providerOrder(backend, resolved);
-    const { attempts, skipped } = providerAttempts(order, backend);
+    const backendName = resolved.engine.backendName ?? `onnxruntime-${backend.track}`;
+    const { attempts, skipped } =
+      resolved.engine.providerAttempts?.(order) ?? providerAttempts(order, backend);
     for (const ep of skipped)
-      this.warnOnce(
-        `ortllama: onnxruntime-${backend.track} has no ${ep} execution provider here; skipping it`
-      );
+      this.warnOnce(`ortllama: ${backendName} has no ${ep} execution provider here; skipping it`);
     let executionProviders;
     let instance;
     for (const [i, eps] of attempts.entries()) {
@@ -227,7 +227,7 @@ export class Runtime {
       id: resolved.id,
       variant: resolved.variant,
       engine: resolved.engine.name,
-      backend: `onnxruntime-${backend.track}`,
+      backend: backendName,
       executionProviders,
       providerSource: source,
       modelBytes: await bytesOf(resolved),
