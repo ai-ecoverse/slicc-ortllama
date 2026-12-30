@@ -1,5 +1,7 @@
 # slicc-ortllama
 
+![A smug felt llama lounges in an armchair by the fire](https://raw.githubusercontent.com/ai-ecoverse/slicc-ortllama/main/docs/hero.webp)
+
 [![npm](https://img.shields.io/npm/v/@ai-ecoverse/slicc-ortllama)](https://www.npmjs.com/package/@ai-ecoverse/slicc-ortllama)
 [![CI](https://github.com/ai-ecoverse/slicc-ortllama/actions/workflows/ci.yml/badge.svg)](https://github.com/ai-ecoverse/slicc-ortllama/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/ai-ecoverse/slicc-ortllama)](LICENSE)
