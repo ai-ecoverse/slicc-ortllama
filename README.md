@@ -113,7 +113,7 @@ Good to know:
 - **Images** are OpenAI `image_url` parts with inline `data:` URLs (PNG, JPEG, WebP; at most 8 per request, 10 MiB each).
 - **Embeddings** take `task` (such as `search result`) and `input_type` (`query` or `document`), and ortllama adds EmbeddingGemma 2's prompt prefix. Embed queries and documents at the same size and variant.
 - **Transcription** reads WAV, mp3, FLAC, Ogg, WebM and PCM, up to 30 minutes. AAC (M4A, phone memos) needs Chrome's WebCodecs or an [optional package](#model-libraries).
-- **Speech** returns `wav`, `pcm`, `mp3`, `opus`, `flac` or `aac`, and the first sentence arrives while the rest is synthesized. Kokoro needs a [phonemizer](#model-libraries); Phonon takes `speed` from export revision `1305012` on.
+- **Speech** returns `wav`, `pcm`, `mp3`, `opus`, `flac` or `aac`, and the first sentence arrives while the rest is synthesized. Kokoro needs a [phonemizer](#model-libraries); Phonon takes `speed` from export revision `1305012` on. Phonon runs on the CPU or WASM by default, because WebGPU is slower and its `fp16` output drifts.
 - **Dexter** keeps no state: the client sends two frames and the last 60 cursor states, and plays the answer.
 
 `@ai-ecoverse/slicc-ortllama/pi-audio` builds [pi-audio](https://github.com/ai-ecoverse/pi-audio#models-and-adapters) models for these routes: `transcriptionModel`, `realtimeTranscriptionModel` and `speechModel`, or all three with `voiceModels(baseUrl)` (default `http://127.0.0.1:11435/v1`).
@@ -230,7 +230,7 @@ curl -s localhost:11435/v1/audio/transcriptions -F file=@clip.wav \
 
 ortllama also runs GGUF models through [`@wllama/wllama`](https://github.com/ngxson/wllama) 4.0.0, llama.cpp in WebAssembly. ONNX stays the default for every role: a GGUF model answers only when a request or an alias names it, such as `mistralai/Ministral-3-3B-Instruct-2512-GGUF:Q4_K_M`. `gguf` models answer chat; `gguf-decisions` models, such as `ggml-org/Laya-GGUF` and LiquidAI's d1, answer System One.
 - Install `@wllama/wllama@4.0.0`, and on a host also `webgpu@0.6.2` for WebGPU. wllama needs WebAssembly JSPI: Node 24.22 or later (or an older 24 with `--experimental-wasm-jspi`), or Chrome 137 or later.
-- GGUF models load one at a time, and each serves one request at a time. On the CPU, a model must fit WebAssembly's 4 GB heap next to its context window; one that doesn't answers `507`.
+- GGUF models load one at a time, and each serves one request at a time. On the CPU, a model must fit WebAssembly's 4 GB heap next to its context window; one that doesn't answers `507`. Unloading a GGUF model on a host's WebGPU can leave about 1 GB in memory until the process exits.
 - **Known drift.** On the CPU and in the kernel's wasm, wllama 4's new CPU kernels (an upstream change) flip 1 of Laya's 18 `check` answers. WebGPU is unaffected. `ortllama check` reports it as known drift instead of failing, for that model only.
 
 ### Model libraries
@@ -265,6 +265,8 @@ Each model loads on one execution provider, with `cpu` (`wasm` in the browser) f
 | browser (`onnxruntime-web`)     | `webgpu,wasm`, or `wasm` without WebGPU |
 | Node without `onnxruntime-node` | `wasm`                                  |
 
+Of the `onnxruntime-node` hosts, only macOS arm64 has been run on real hardware. On Linux x64, CI runs Silero VAD without a GPU or Vulkan driver, where CUDA and WebGPU fail and the model loads on `cpu`. CUDA on Linux, Linux arm64, and WebGPU and DirectML on Windows are what `onnxruntime-node` ships, untested.
+
 ## Configuration
 
 | Variable                 | Default                                 |                                                                                                                  |
@@ -296,7 +298,7 @@ Node ≥ 24.
 
 An integration test runs when its models are in the Hugging Face cache, and skips otherwise; `ORTLLAMA_REQUIRE_MODEL=1` makes a missing model a failure. `node scripts/fixtures.mjs <model>…` writes `check` fixtures on the host CPU.
 
-CI is [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline): lint, the integration tests in two shards, and a Claude and a Codex review on every pull request. CI has no Hugging Face cache, so it runs the tests that need no model, plus a GGUF chat test that downloads `bartowski/SmolLM2-135M-Instruct-GGUF` at revision `09816ac`. On `main`, [semantic-release](https://semantic-release.gitbook.io) publishes to npm with provenance, so commit messages follow [Conventional Commits](https://www.conventionalcommits.org).
+CI is [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline): lint, the integration tests in two shards, and a Claude and a Codex review on every pull request. CI has no Hugging Face cache, so it runs the tests that need no model, plus a GGUF chat test and an execution provider test that download `bartowski/SmolLM2-135M-Instruct-GGUF` and Silero VAD. On `main`, [semantic-release](https://semantic-release.gitbook.io) publishes to npm with provenance, so commit messages follow [Conventional Commits](https://www.conventionalcommits.org).
 
 ## Related projects
 

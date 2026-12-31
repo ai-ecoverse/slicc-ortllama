@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { readFile, rm } from 'node:fs/promises';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { main } from '../../src/cli.js';
 import { openCatalog, startServer } from '../../src/index.js';
+import { downloadCache } from './hub.mjs';
 
 const REPO = 'bartowski/SmolLM2-135M-Instruct-GGUF';
 const REVISION = '09816acd5d99df7be770d85ea30822623dab342c';
@@ -30,29 +28,11 @@ async function cached(env, model = MODEL) {
   }
 }
 
-async function download() {
-  const root = await mkdtemp(join(tmpdir(), 'ortllama-smollm-'));
-  const dir = join(root, `models--${REPO.replace('/', '--')}`);
-  const response = await fetch(`https://huggingface.co/${REPO}/resolve/${REVISION}/${FILE}`);
-  assert.equal(response.status, 200, `downloading ${FILE}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  assert.equal(createHash('sha256').update(bytes).digest('hex'), ETAG);
-  const blob = join(dir, 'blobs', ETAG);
-  const link = join(dir, 'snapshots', REVISION, FILE);
-  await mkdir(dirname(blob), { recursive: true });
-  await mkdir(dirname(link), { recursive: true });
-  await writeFile(blob, bytes);
-  await mkdir(join(dir, 'refs'), { recursive: true });
-  await writeFile(join(dir, 'refs', 'main'), REVISION);
-  await symlink(relative(dirname(link), blob), link);
-  return root;
-}
-
 const wllama = jspi || process.execArgv.includes(JSPI);
 let env = { ...process.env, ORTLLAMA_EP: process.env.ORTLLAMA_EP ?? 'cpu', ORTLLAMA_API_KEY: '' };
 let fetched = null;
 if (wllama && !(await cached(env)) && process.env.CI) {
-  fetched = await download();
+  fetched = await downloadCache({ repo: REPO, revision: REVISION, file: FILE, sha: ETAG });
   env = { ...env, HF_HUB_CACHE: fetched };
 }
 const have = await cached(env);
