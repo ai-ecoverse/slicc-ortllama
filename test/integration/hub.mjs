@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -102,4 +103,22 @@ export async function hubCache(layout, files, { stray = null } = {}) {
     await symlink(relative(dirname(link), blob), link);
   }
   return { cache, shared };
+}
+
+export async function downloadCache({ repo, revision, file, sha }) {
+  const cache = await mkdtemp(join(tmpdir(), 'ortllama-download-'));
+  const dir = join(cache, `models--${repo.replace('/', '--')}`);
+  const response = await fetch(`https://huggingface.co/${repo}/resolve/${revision}/${file}`);
+  assert.equal(response.status, 200, `downloading ${file}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.equal(sha256(bytes), sha);
+  const blob = join(dir, 'blobs', sha);
+  const link = join(dir, 'snapshots', revision, file);
+  await mkdir(dirname(blob), { recursive: true });
+  await mkdir(dirname(link), { recursive: true });
+  await writeFile(blob, bytes);
+  await mkdir(join(dir, 'refs'), { recursive: true });
+  await writeFile(join(dir, 'refs', 'main'), revision);
+  await symlink(relative(dirname(link), blob), link);
+  return cache;
 }
