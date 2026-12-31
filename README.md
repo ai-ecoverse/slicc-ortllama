@@ -265,7 +265,7 @@ Each model loads on one execution provider, with `cpu` (`wasm` in the browser) f
 | browser (`onnxruntime-web`)     | `webgpu,wasm`, or `wasm` without WebGPU |
 | Node without `onnxruntime-node` | `wasm`                                  |
 
-Only macOS arm64 has been run on real GPU hardware. CI loads Silero VAD on Linux x64 without a GPU. The other rows, including CUDA on Linux and WebGPU and DirectML on Windows, are what `onnxruntime-node` ships, untested.
+Of the `onnxruntime-node` hosts, only macOS arm64 has been run on real hardware. On Linux x64, CI runs Silero VAD without a GPU or Vulkan driver, where CUDA and WebGPU fail and the model loads on `cpu`. CUDA on Linux, Linux arm64, and WebGPU and DirectML on Windows are what `onnxruntime-node` ships, untested.
 
 ## Configuration
 
@@ -298,7 +298,7 @@ Node ≥ 24.
 
 An integration test runs when its models are in the Hugging Face cache, and skips otherwise; `ORTLLAMA_REQUIRE_MODEL=1` makes a missing model a failure. `node scripts/fixtures.mjs <model>…` writes `check` fixtures on the host CPU.
 
-CI is [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline): lint, the integration tests in two shards, and a Claude and a Codex review on every pull request. CI has no Hugging Face cache, so it runs the tests that need no model, plus a GGUF chat test that downloads `bartowski/SmolLM2-135M-Instruct-GGUF` at revision `09816ac`. On `main`, [semantic-release](https://semantic-release.gitbook.io) publishes to npm with provenance, so commit messages follow [Conventional Commits](https://www.conventionalcommits.org).
+CI is [slicc-shared-web's pipeline](https://github.com/ai-ecoverse/slicc-shared-web#pipeline): lint, the integration tests in two shards, and a Claude and a Codex review on every pull request. CI has no Hugging Face cache, so it runs the tests that need no model, plus a GGUF chat test and an execution provider test that download `bartowski/SmolLM2-135M-Instruct-GGUF` and Silero VAD. On `main`, [semantic-release](https://semantic-release.gitbook.io) publishes to npm with provenance, so commit messages follow [Conventional Commits](https://www.conventionalcommits.org).
 
 ## Related projects
 
